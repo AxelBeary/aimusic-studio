@@ -50,7 +50,7 @@ def test_source_named_lineage_does_not_collide_with_link_map(tmp_path):
     project.record_save(tmp_path, 'lineage', '/music/lineage.mid', 'edits/lineage-v1', {})
     assert project.history(tmp_path, 'edits/lineage-v1')['source'] == 'lineage'
     assert len(project.history(tmp_path, 'lineage')['versions']) == 1
-    assert (tmp_path / 'projects' / 'lineage-map.json').is_file()
+    assert (tmp_path / 'projects' / '.lineage' / 'links.json').is_file()
     assert (tmp_path / 'projects' / 'lineage.json').is_file()
 
 
@@ -58,3 +58,19 @@ def test_lineage_is_cycle_safe(tmp_path):
     project.link(tmp_path, 'a', 'b')
     project.link(tmp_path, 'b', 'a')
     assert project.source_of(tmp_path, 'a') in ('a', 'b')
+
+
+def test_record_save_restores_full_history_when_link_fails(tmp_path, monkeypatch):
+    for i in range(project.VERSION_CAP):
+        project.record_save(tmp_path, 'song', '/music/song.mid', f'edits/v{i}', {})
+    before = project.history(tmp_path, 'song')['versions']
+    original = project.link
+    monkeypatch.setattr(project, 'link', lambda *a, **k: (_ for _ in ()).throw(OSError('fail')))
+    try:
+        project.record_save(tmp_path, 'song', '/music/song.mid', 'edits/failing', {})
+    except OSError:
+        pass
+    else:
+        raise AssertionError('expected link failure')
+    assert project.history(tmp_path, 'song')['versions'] == before
+    monkeypatch.setattr(project, 'link', original)

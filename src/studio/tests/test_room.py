@@ -9,7 +9,7 @@ def test_registered_custom_port_is_discovered(tmp_path, monkeypatch):
     room.Client(18891, paths).write_state({'port': 18891, 'pid': 1234})
     seen = []
 
-    def alive(port, candidate_paths, timeout=0.6):
+    def alive(port, candidate_paths, timeout=0.6, host='127.0.0.1'):
         seen.append(port)
         return port == 18891 and candidate_paths.root == paths.root
 
@@ -50,11 +50,11 @@ def test_manual_server_registers_then_waits_for_health_before_unlock(monkeypatch
             events.append('lock')
             return nullcontext()
         @staticmethod
-        def find_port(_paths):
+        def find_port(_paths, host='127.0.0.1'):
             events.append('find')
             return None
         @staticmethod
-        def _alive(_port, _paths):
+        def _alive(_port, _paths, timeout=0.6, host='127.0.0.1'):
             events.append('health')
             return True
 

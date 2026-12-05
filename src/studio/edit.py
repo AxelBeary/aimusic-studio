@@ -52,8 +52,26 @@ def _flatten(track) -> list[list]:
 
 
 def _pack(flat: list[list]) -> mido.MidiTrack:
-    """Absolute ticks -> deltas, note_offs ordered before note_ons at the same tick."""
-    order = sorted(range(len(flat)), key=lambda i: (flat[i][0], i))
+    """Pack absolute events without creating boundary overlaps or moving zero notes."""
+    active_before = {}
+    active = set()
+    last_tick = None
+    for tick, msg in flat:
+        if tick != last_tick:
+            active_before[tick] = set(active)
+            last_tick = tick
+        if msg.type == 'note_on' and msg.velocity > 0:
+            active.add((msg.channel, msg.note))
+        elif _is_off(msg):
+            active.discard((msg.channel, msg.note))
+
+    def priority(i):
+        tick, msg = flat[i]
+        if _is_off(msg) and (msg.channel, msg.note) in active_before.get(tick, set()):
+            return 0
+        return 1
+
+    order = sorted(range(len(flat)), key=lambda i: (flat[i][0], priority(i), i))
     tr, prev = mido.MidiTrack(), 0
     for i in order:
         tick, msg = flat[i]
@@ -447,6 +465,8 @@ def _insert_event(flat, pair, *, is_off):
         if when > tick:
             at = i
             break
+        if current is None:
+            continue
         if when == tick and current.type == 'end_of_track':
             at = i
             break

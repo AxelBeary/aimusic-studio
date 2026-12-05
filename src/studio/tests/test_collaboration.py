@@ -380,3 +380,13 @@ def test_normal_patch_publication_failure_rolls_back_file_and_history(origin, mu
         'piece': body['piece'], 'base': body['base'], 'patch': body['patch']})
     assert status == 200 and result['ok'] is True
     assert len(list(music.edits.glob('*.mid'))) == 1
+
+
+def test_delete_and_add_same_tick_is_safe(origin):
+    body = proposal_body(origin)
+    old_id = body['patch']['updates'][0]['id']
+    body['patch'] = {'deletes': [old_id], 'adds': [{'track': 0, 'start_tick': 0,
+                                                    'duration_ticks': 240,
+                                                    'pitch': 62, 'velocity': 80}]}
+    status, result = request(origin, '/api/proposals', body)
+    assert status == 201, result

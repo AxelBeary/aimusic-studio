@@ -37,6 +37,7 @@ def _path(data_dir, source_id: str) -> Path:
 
 
 def _write(path: Path, doc: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix('.json.tmp')
     tmp.write_text(json.dumps(doc, ensure_ascii=False, indent=2) + '\n',
                    encoding='utf-8')
@@ -71,8 +72,23 @@ def record_save(data_dir, source_id: str, source_path: str, piece_id: str,
             'counts': counts,
         })
         doc['versions'] = doc['versions'][-VERSION_CAP:]
-    _write(_path(data_dir, root), doc)
-    link(data_dir, piece_id, root)
+    history_path = _path(data_dir, root)
+    links_path = _lineage_path(data_dir)
+    old_history = history_path.read_bytes() if history_path.exists() else None
+    old_links = links_path.read_bytes() if links_path.exists() else None
+    try:
+        _write(history_path, doc)
+        link(data_dir, piece_id, root)
+    except Exception:
+        if old_history is None:
+            history_path.unlink(missing_ok=True)
+        else:
+            history_path.write_bytes(old_history)
+        if old_links is None:
+            links_path.unlink(missing_ok=True)
+        else:
+            links_path.write_bytes(old_links)
+        raise
     return doc
 
 
@@ -99,14 +115,16 @@ def save_settings(data_dir, source_id: str, settings: dict) -> dict:
 
 # ---- lineage: a saved copy remembers the piece it was edited from ----
 def _lineage_path(data_dir) -> Path:
-    return _dir(data_dir) / 'lineage-map.json'
+    return _dir(data_dir) / '.lineage' / 'links.json'
 
 
 def _lineage(data_dir) -> dict:
     path = _lineage_path(data_dir)
     if not path.exists():
-        # Read the legacy location once, filtering out project documents (a
-        # source literally named lineage previously collided with this file).
+        # Read pre-v0.6 maps once; new links live in a dedicated directory so
+        # no source/project name can collide with the index.
+        path = _dir(data_dir) / 'lineage-map.json'
+    if not path.exists():
         path = _dir(data_dir) / 'lineage.json'
     try:
         doc = json.loads(path.read_text(encoding='utf-8'))

@@ -35,9 +35,9 @@ DEFAULT_PORTS = tuple(range(8770, 8782))
 
 
 # ────────────────────────── transport ──────────────────────────
-def _alive(port: int, paths: Paths, timeout: float = 0.6) -> bool:
+def _alive(port: int, paths: Paths, timeout: float = 0.6, host: str = '127.0.0.1') -> bool:
     try:
-        with urllib.request.urlopen(f'http://127.0.0.1:{port}/api/health',
+        with urllib.request.urlopen(f'http://{host}:{port}/api/health',
                                     timeout=timeout) as r:
             health = json.load(r)
             return (health.get('studio') is True
@@ -104,17 +104,17 @@ class Client:
 
 
 # ────────────────────────── discovery / launch ──────────────────────────
-def find_port(paths: Paths, ports=DEFAULT_PORTS) -> int | None:
+def find_port(paths: Paths, ports=DEFAULT_PORTS, host: str = '127.0.0.1') -> int | None:
     st = {}
     try:
         st = json.loads((paths.data / 'room_state.json').read_text(encoding='utf-8'))
     except Exception:
         pass
     p = st.get('port')
-    if isinstance(p, int) and _alive(p, paths):
+    if isinstance(p, int) and _alive(p, paths, host=host):
         return p
     for port in ports:
-        if _alive(port, paths):
+        if _alive(port, paths, host=host):
             return port
     return None
 
