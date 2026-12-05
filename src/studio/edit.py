@@ -1,0 +1,301 @@
+"""Apply edits to a MIDI file — always save-as, never overwrite the source.
+
+Why absolute ticks, not delta-time
+----------------------------------
+MIDI event times are deltas from the previous event. Nudging one note's start
+changes every later event in that track. Measured on a real file: editing 3
+notes rewrote 87. So we flatten the track to absolute ticks, edit, then
+recompute the deltas. Only the named notes move.
+
+Why a patch object instead of a list of "edits"
+-----------------------------------------------
+The first version could only *change* notes that already existed. Copy/paste,
+pencil-drawn notes and Delete all need to add and remove notes, and a real
+editor also needs to rename a track or change its instrument. So the write
+path takes one all-or-nothing patch:
+
+    {
+      "updates":     [{"id": "0:12", "pitch": 61, ...}],
+      "deletes":     ["0:13", ...],
+      "adds":        [{"track": 0, "start_tick": 0, "duration_ticks": 480,
+                       "pitch": 60, "velocity": 100, "channel": 0}],
+      "track_edits": [{"index": 0, "name": "Strings", "program": 48,
+                       "channel": 2, "volume": 100, "pan": 64}]
+    }
+
+Unknown ids are a hard error: saving a partial file would silently drop edits
+the human just made.
+"""
+from __future__ import annotations
+
+import json
+import time
+from pathlib import Path
+
+import mido
+
+NOTE_FIELDS = ('pitch', 'start_tick', 'duration_ticks', 'velocity')
+
+
+def _is_off(msg) -> bool:
+    return msg.type == 'note_off' or (msg.type == 'note_on' and msg.velocity == 0)
+
+
+def _flatten(track) -> list[list]:
+    """[abs_tick, msg-with-zero-time] so we can move events freely."""
+    out, tick = [], 0
+    for msg in track:
+        tick += msg.time
+        out.append([tick, msg.copy(time=0)])
+    return out
+
+
+def _pack(flat: list[list]) -> mido.MidiTrack:
+    """Absolute ticks -> deltas, note_offs ordered before note_ons at the same tick."""
+    order = sorted(range(len(flat)),
+                   key=lambda i: (flat[i][0], 0 if _is_off(flat[i][1]) else 1, i))
+    tr, prev = mido.MidiTrack(), 0
+    for i in order:
+        tick, msg = flat[i]
+        tr.append(msg.copy(time=max(0, tick - prev)))
+        prev = tick
+    return tr
+
+
+def _note_rec(ti: int, idx: int, track_name: str, channel: int, pitch: int,
+              start: int, end: int, velocity: int) -> dict:
+    return {'id': f'{ti}:{idx}', 'track_index': ti, 'track_name': track_name,
+            'channel': channel, 'pitch': pitch, 'start_tick': start,
+            'duration_ticks': end - start, 'velocity': velocity}
+
+
+def _scan(track, ti: int):
+    """Yield (start_tick, on_msg_index, end_tick, off_index, channel, pitch, vel).
+
+    off_index is None when the note never got a matching note_off.
+    """
+    tick, open_notes = 0, {}
+    out = []
+    for mi, msg in enumerate(track):
+        tick += msg.time
+        if msg.type == 'note_on' and msg.velocity > 0:
+            open_notes.setdefault((msg.channel, msg.note), []).append(
+                (tick, msg.velocity, mi))
+        elif _is_off(msg):
+            key = (msg.channel, msg.note)
+            if open_notes.get(key):
+                st, vel, on_idx = open_notes[key].pop()
+                out.append((st, on_idx, tick, mi, msg.channel, msg.note, vel))
+    for (ch, pitch), rest in open_notes.items():
+        for st, vel, on_idx in rest:
+            out.append((st, on_idx, tick, None, ch, pitch, vel))
+    out.sort(key=lambda r: r[0])
+    return out, tick
+
+
+def read_notes(path) -> dict:
+    """Parse notes with a stable id: '<track index>:<index of its note_on in that track>'.
+
+    Note: message indices are counted on the file as read, so an id stays valid
+    only for that exact file — which is why every save writes a NEW file.
+    """
+    mid = mido.MidiFile(str(path))
+    tracks = []
+    for ti, tr in enumerate(mid.tracks):
+        recs, _ = _scan(tr, ti)
+        notes = [_note_rec(ti, r[1], tr.name or '', r[4], r[5], r[0], r[2], r[6])
+                 for r in recs]
+        if notes:
+            tracks.append({'index': ti, 'name': tr.name or '', 'notes': notes})
+    return {'tpb': mid.ticks_per_beat, 'type': mid.type, 'tracks': tracks}
+
+
+def _normalize_patch(patch: dict) -> dict:
+    if not isinstance(patch, dict):
+        raise ValueError('patch must be an object')
+    out = {
+        'updates': list(patch.get('updates') or []),
+        'deletes': [str(x) for x in (patch.get('deletes') or [])],
+        'adds': list(patch.get('adds') or []),
+        'track_edits': list(patch.get('track_edits') or []),
+    }
+    for key in ('updates', 'adds', 'track_edits'):
+        for item in out[key]:
+            if not isinstance(item, dict):
+                raise ValueError(f'{key} entries must be objects')
+    for item in out['updates']:
+        if not item.get('id'):
+            raise ValueError('every update needs an id')
+        for f in NOTE_FIELDS:
+            if f in item and not isinstance(item[f], (int, float)):
+                raise ValueError(f'update {item["id"]}: {f} must be a number')
+    for item in out['adds']:
+        for f in ('track', 'start_tick', 'duration_ticks', 'pitch', 'velocity'):
+            if f not in item:
+                raise ValueError(f'every add needs {f}')
+    return out
+
+
+def save_patch(src, patch, out_path) -> dict:
+    """Apply one all-or-nothing patch and write a NEW file.
+
+    The source is never opened for writing. On any validation error nothing is
+    written — a half-saved file would silently lose the human's edits.
+    """
+    src = Path(src)
+    out_path = Path(out_path)
+    p = _normalize_patch(patch)
+    mid = mido.MidiFile(str(src))
+    n_tracks = len(mid.tracks)
+
+    # --- index every note in the file -------------------------------
+    index: dict[str, tuple[int, int, int | None, int, int, int, int]] = {}
+    flat_by_track: dict[int, list[list]] = {}
+    for ti, tr in enumerate(mid.tracks):
+        recs, _ = _scan(tr, ti)
+        for st, on_idx, end, off_idx, ch, pitch, vel in recs:
+            index[f'{ti}:{on_idx}'] = (ti, on_idx, off_idx, st, end, pitch, vel)
+        flat_by_track[ti] = _flatten(tr)
+
+    ids_to_check = [str(e['id']) for e in p['updates']] + list(p['deletes'])
+    unknown = [i for i in ids_to_check if i not in index]
+    if unknown:
+        raise ValueError(f'{len(unknown)} note id(s) not in this MIDI '
+                         f'(e.g., {", ".join(unknown[:5])}); refusing to save a partial file')
+    for a in p['adds']:
+        ti = int(a['track'])
+        if not (0 <= ti < n_tracks):
+            raise ValueError(f'add: track index {ti} out of range (0..{n_tracks - 1})')
+
+    # --- track-level edits (rename / instrument / channel / mixer) ---
+    touched: set[int] = set()
+    for te in p['track_edits']:
+        if 'index' not in te:
+            raise ValueError('track_edits entries need index')
+        ti = int(te['index'])
+        if not (0 <= ti < n_tracks):
+            raise ValueError(f'track_edits: index {ti} out of range')
+        touched.add(ti)
+        flat = flat_by_track[ti]
+        if 'name' in te:
+            # drop any existing track_name, put the new one at tick 0
+            flat[:] = [[t, m] for (t, m) in flat if m.type != 'track_name']
+            flat.append([0, mido.MetaMessage('track_name', name=str(te['name'])[:120], time=0)])
+        if 'channel' in te:
+            ch = max(0, min(15, int(te['channel'])))
+            for pair in flat:
+                if hasattr(pair[1], 'channel'):
+                    pair[1].channel = ch
+        if 'program' in te:
+            prog = max(0, min(127, int(te['program'])))
+            ch = int(te.get('channel', _dominant_channel(flat)))
+            for pair in flat:
+                if pair[1].type == 'program_change' and pair[1].channel == ch:
+                    pair[1].program = prog
+                    break
+            else:
+                flat.append([0, mido.Message('program_change', channel=ch,
+                                             program=prog, time=0)])
+        for cc, key, lo, hi in ((7, 'volume', 0, 127), (10, 'pan', 0, 127)):
+            if key in te:
+                val = max(lo, min(hi, int(te[key])))
+                ch = int(te.get('channel', _dominant_channel(flat)))
+                for pair in flat:
+                    m = pair[1]
+                    if m.type == 'control_change' and m.channel == ch and m.control == cc:
+                        m.value = val
+                        break
+                else:
+                    flat.append([0, mido.Message('control_change', channel=ch,
+                                                 control=cc, value=val, time=0)])
+
+    # --- deletes -----------------------------------------------------
+    deleted = 0
+    for nid in p['deletes']:
+        ti, on_idx, off_idx = index[nid][0], index[nid][1], index[nid][2]
+        flat = flat_by_track[ti]
+        for i in (on_idx, off_idx):
+            if i is not None and i < len(flat):
+                flat[i] = [flat[i][0], None]
+        deleted += 1
+
+    # --- updates -----------------------------------------------------
+    updated = 0
+    for e in p['updates']:
+        ti, on_idx, off_idx, st, end, pitch, vel = index[str(e['id'])]
+        flat = flat_by_track[ti]
+        m_on = flat[on_idx][1]
+        if m_on is None:          # deleted in the same patch; update is moot
+            continue
+        new_start = int(e.get('start_tick', st))
+        new_dur = int(e.get('duration_ticks', max(0, end - st)))
+        new_pitch = int(e.get('pitch', pitch))
+        new_vel = int(e.get('velocity', vel))
+        m_on.note = max(0, min(127, new_pitch))
+        m_on.velocity = max(1, min(127, new_vel))
+        flat[on_idx][0] = max(0, new_start)
+        if off_idx is not None and flat[off_idx][1] is not None:
+            m_off = flat[off_idx][1]
+            m_off.note = m_on.note
+            flat[off_idx][0] = max(new_start + 1, new_start + max(1, new_dur))
+        updated += 1
+
+    # --- adds --------------------------------------------------------
+    added = 0
+    for a in p['adds']:
+        ti = int(a['track'])
+        ch = int(a.get('channel', _dominant_channel(flat_by_track[ti])))
+        ch = max(0, min(15, ch))
+        st = max(0, int(a['start_tick']))
+        dur = max(1, int(a['duration_ticks']))
+        pitch = max(0, min(127, int(a['pitch'])))
+        vel = max(1, min(127, int(a['velocity'])))
+        flat = flat_by_track[ti]
+        flat.append([st, mido.Message('note_on', channel=ch, note=pitch,
+                                      velocity=vel, time=0)])
+        flat.append([st + dur, mido.Message('note_off', channel=ch, note=pitch,
+                                            velocity=0, time=0)])
+        added += 1
+
+    # --- rebuild -----------------------------------------------------
+    new_tracks = []
+    for ti in range(n_tracks):
+        flat = [pair for pair in flat_by_track[ti] if pair[1] is not None]
+        new_tracks.append(_pack(flat))
+    mid.tracks = new_tracks
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    mid.save(str(out_path))
+    return {'ok': True, 'path': str(out_path), 'bytes': out_path.stat().st_size,
+            'updated': updated, 'added': added, 'deleted': deleted,
+            'tracks_touched': len(touched | {int(a['track']) for a in p['adds']})}
+
+
+def _dominant_channel(flat: list[list]) -> int:
+    counts: dict[int, int] = {}
+    for _, m in flat:
+        if m is not None and m.type == 'note_on' and m.velocity > 0:
+            counts[m.channel] = counts.get(m.channel, 0) + 1
+    if not counts:
+        for _, m in flat:
+            if m is not None and hasattr(m, 'channel'):
+                counts[m.channel] = counts.get(m.channel, 0) + 1
+    if not counts:
+        return 0
+    if counts.get(9) and counts[9] * 2 >= sum(counts.values()):
+        return 9
+    return max(counts.items(), key=lambda kv: (kv[1], -kv[0]))[0]
+
+
+def save_edited(src, edits: list[dict], out_path) -> dict:
+    """Backwards-compatible wrapper: a list of updates is just a patch."""
+    res = save_patch(src, {'updates': edits}, out_path)
+    res['applied'] = res['updated']
+    return res
+
+
+def log_edit(data_dir: Path, record: dict) -> None:
+    log = Path(data_dir) / 'edit_log.jsonl'
+    log.parent.mkdir(parents=True, exist_ok=True)
+    with log.open('a', encoding='utf-8') as f:
+        f.write(json.dumps({**record, 'at': time.time()}, ensure_ascii=False) + '\n')

@@ -1,0 +1,214 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MIDI 工作台</title>
+<link rel="stylesheet" href="/web/style.css">
+</head>
+<body>
+<header>
+  <div class="bar">
+    <select id="pieceSelect" title="选曲"></select>
+    <button id="btnPlay" class="primary" title="播放 / 暂停（空格）">▶ 播放</button>
+    <button id="btnStop" title="回开头（Home）">⏮</button>
+    <label class="vol"><span>音量</span><input id="volume" type="range" min="0" max="100" value="85"></label>
+    <label class="chk" title="播放时卷帘跟随播放头">
+      <input type="checkbox" id="followChk" checked><span>跟随</span>
+    </label>
+    <label class="chk" title="点/拖音符时发一个短音（WebAudio，本地合成）">
+      <input type="checkbox" id="sndChk" checked><span>试音</span>
+    </label>
+    <span class="spacer"></span>
+    <span class="pill" id="statNotes">—</span>
+    <span class="pill" id="statDur">—</span>
+    <span class="pill" id="statOffset" title="音频与 MIDI 的时间基准差（音频时间 = MIDI 时间 + 偏移）">偏移 0.00s</span>
+    <span class="pill warn" id="statWarn" hidden>⚠ <b>0</b></span>
+  </div>
+
+  <div class="bar sub">
+    <label class="zoom"><span>横向</span><input id="zoomX" type="range" min="4" max="400" value="36"></label>
+    <label class="zoom"><span>纵向</span><input id="zoomY" type="range" min="4" max="26" value="11"></label>
+    <button id="btnFit" title="整曲铺满（F）">铺满</button>
+    <label class="zoom"><span>网格</span>
+      <select id="snap">
+        <option value="off">关</option>
+        <option value="1/64">1/64</option>
+        <option value="1/32">1/32</option>
+        <option value="1/16" selected>1/16</option>
+        <option value="1/8">1/8</option>
+        <option value="1/4">1/4</option>
+        <option value="1/2">1/2</option>
+        <option value="bar">小节</option>
+      </select>
+    </label>
+    <button id="btnLoop" title="循环播放选区（L）">⟲ 循环</button>
+    <span class="sep"></span>
+    <label class="zoom"><span>工具</span>
+      <select id="tool">
+        <option value="select">选择</option>
+        <option value="draw">画音符</option>
+        <option value="erase">擦除</option>
+      </select>
+    </label>
+    <button id="btnUndo" title="撤销（Ctrl+Z）">↶ 撤销</button>
+    <button id="btnRedo" title="重做（Ctrl+Shift+Z）">↷ 重做</button>
+    <span class="sep"></span>
+    <button id="btnSelAll" title="全选（Ctrl+A）">全选</button>
+    <button id="btnSelInvert" title="反选">反选</button>
+    <button id="btnSelTrack" title="只选当前框内这些轨的全部时间">扩到整轨</button>
+    <button id="btnSelBar" title="把选区对齐到小节线">对齐小节</button>
+    <button id="btnClearSel" title="清空选区（Esc）">清空选区</button>
+    <span class="sep"></span>
+    <button id="btnSave" class="warn" title="把改动另存为新 MIDI（⛔ 不覆盖原文件）">💾 另存 MIDI</button>
+    <button id="btnReload" title="重新读取 MIDI">⟳ 重载</button>
+    <button id="btnQuick" title="按当前状态快速合成试听 WAV">⚡ 试听</button>
+  </div>
+
+  <div class="bar sub ops">
+    <span class="grouplabel">移调</span>
+    <button data-op="transpose" data-p="semitones:-12" title="降一个八度（Shift+↓）">−8va</button>
+    <button data-op="transpose" data-p="semitones:-1" title="降半音（↓）">−1</button>
+    <button data-op="transpose" data-p="semitones:1" title="升半音（↑）">+1</button>
+    <button data-op="transpose" data-p="semitones:12" title="升一个八度（Shift+↑）">+8va</button>
+    <span class="sep"></span>
+    <span class="grouplabel">节奏</span>
+    <button data-op="quantize" data-p="" title="按当前网格吸附位置与时值（Q）">量化</button>
+    <button data-op="quantize" data-p="quantize_duration:false" title="只吸附起点">只量化位置</button>
+    <button data-op="set_length" data-p="mode:legato" title="连奏：每个音延长到下一个音">连奏</button>
+    <button data-op="set_length" data-p="mode:staccato" title="断奏：时值减半">断奏</button>
+    <button data-op="humanize" data-p="timing_ticks:8,velocity_range:6" title="轻微人性化（时值/力度抖动）">人性化</button>
+    <button data-op="reverse" data-p="" title="选区时间镜像">反转</button>
+    <span class="sep"></span>
+    <span class="grouplabel">力度</span>
+    <button data-op="velocity_ramp" data-p="start:40,end:120,by:time" title="按时间做力度渐变">渐强</button>
+    <button data-op="velocity_ramp" data-p="start:120,end:40,by:time" title="按时间做力度渐变">渐弱</button>
+    <button data-op="scale_velocity" data-p="factor:1.12" title="整体加力度">+10%</button>
+    <button data-op="scale_velocity" data-p="factor:0.88" title="整体减力度">−10%</button>
+    <span class="sep"></span>
+    <button id="btnCopyNotes" title="复制选中音符（Ctrl+C）">复制</button>
+    <button id="btnPasteNotes" title="粘贴到播放头（Ctrl+V）">粘贴</button>
+    <button id="btnDupNotes" title="原地重复一份（Ctrl+D）">重复</button>
+    <button id="btnDelNotes" title="删除选中音符（Delete）">删除</button>
+    <span class="sep"></span>
+    <button id="btnExportMidi" title="把选区切成独立 .mid（Ctrl+E）">导出 MIDI</button>
+    <select id="moreOps" title="更多操作：摇摆、乐理、时间段编辑">
+      <option value="">更多操作…</option>
+      <optgroup label="律动">
+        <option value="swing:0.5">摇摆 50%</option>
+        <option value="swing:1">摇摆 100%（三连感）</option>
+        <option value="swing:0">取消摇摆（平直）</option>
+      </optgroup>
+      <optgroup label="乐理">
+        <option value="key">检测调</option>
+        <option value="snapkey">吸附到检测到的调</option>
+        <option value="scale">按指定调吸附…</option>
+        <option value="chord">在播放头插入和弦…</option>
+      </optgroup>
+      <optgroup label="时间段">
+        <option value="insertbar">插入一小节空白</option>
+        <option value="duprange">把选区复制到选区末尾（反复）</option>
+        <option value="delrange">删除选区这段时间</option>
+      </optgroup>
+    </select>
+    <button id="btnHelp" title="快捷键与说明（?）">?</button>
+  </div>
+</header>
+
+<main>
+  <div id="timelineWrap">
+    <canvas id="timeline"></canvas>
+    <div id="tlLegend"></div>
+  </div>
+  <div id="rollWrap">
+    <div id="keys"><canvas id="keysCanvas"></canvas></div>
+    <div id="rollScroll">
+      <canvas id="roll"></canvas>
+    </div>
+    <div id="velLabel"><span>力度</span><canvas id="velKeys"></canvas></div>
+    <div id="velWrap">
+      <canvas id="velCanvas"></canvas>
+    </div>
+  </div>
+</main>
+
+<aside id="side">
+  <div id="chatPane">
+    <h2>对话 <small id="chatState">待连接</small></h2>
+    <div id="chatLog" class="chatlog">
+      <div class="msg sys">窗口已开。AI 可以从终端直接说话，也可以在这里看到你的回复。</div>
+    </div>
+    <div class="chatinput">
+      <textarea id="chatText" rows="2" placeholder="跟 AI 说点什么…（Ctrl+Enter 发送）"></textarea>
+      <div class="chatbtns">
+        <button id="btnChatSel" title="把当前选区连同这句话一起发过去">带上选区</button>
+        <button id="btnChatSend" class="primary">发送</button>
+      </div>
+    </div>
+  </div>
+
+  <h2>轨道 <small id="trackCount"></small></h2>
+  <div class="filters">
+    <select id="filterInst" title="只显示这些乐器">
+      <option value="">全部乐器</option>
+    </select>
+    <input id="filterText" type="search" placeholder="按轨名过滤…" title="按轨名/乐器名过滤">
+    <button id="filterClear" title="清除筛选">清</button>
+  </div>
+  <div class="filters ops2">
+    <button id="btnShowAll" title="全部显示">全显</button>
+    <button id="btnHideAll" title="全部隐藏">全隐</button>
+    <button id="btnUnsolo" title="取消独奏">取消独奏</button>
+    <button id="btnUnmute" title="取消全部静音">取消静音</button>
+  </div>
+  <div id="tracks" class="tracks"></div>
+
+  <h2>选区 <small id="selCount">0 个音符</small></h2>
+  <div id="selBox" class="selbox">在卷帘上<strong>拖框</strong>圈选，或用 <kbd>Shift</kbd>+拖追加；双击空白处加音符。</div>
+  <div id="noteList" class="notelist"></div>
+
+  <h2>给 AI 的指令</h2>
+  <textarea id="note" rows="4" placeholder="例：把这一段的和声换成 IV–V–vi；低音太闷，抬一个八度；这里加一层弦乐垫"></textarea>
+  <button id="btnBrief" class="primary wide">生成派工单</button>
+  <div class="row">
+    <button id="btnExport" title="把选区导出成 JSON 文件，交给 AI 或存档">导出 JSON</button>
+    <button id="btnCopy" title="把选区摘要复制到剪贴板">复制描述</button>
+  </div>
+  <div id="brief" class="brief" hidden></div>
+</aside>
+
+<div id="hint" class="hint"></div>
+<audio id="audio" preload="auto"></audio>
+
+<div id="help" class="modal" hidden>
+  <div class="modalbox">
+    <h2>快捷键 / 用法 <button id="btnHelpClose" class="close">×</button></h2>
+    <div class="helpgrid">
+      <div><kbd>空格</kbd> 播放 / 暂停</div>
+      <div><kbd>Home</kbd> 回开头</div>
+      <div><kbd>F</kbd> 整曲铺满</div>
+      <div><kbd>L</kbd> 循环选区</div>
+      <div><kbd>Q</kbd> 按网格量化</div>
+      <div><kbd>1</kbd>–<kbd>7</kbd> 切换网格</div>
+      <div><kbd>↑</kbd> / <kbd>↓</kbd> 半音移调</div>
+      <div><kbd>Shift</kbd>+<kbd>↑↓</kbd> 八度移调</div>
+      <div><kbd>Ctrl</kbd>+<kbd>Z</kbd> 撤销</div>
+      <div><kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>Z</kbd> 重做</div>
+      <div><kbd>Ctrl</kbd>+<kbd>A</kbd> 全选</div>
+      <div><kbd>Ctrl</kbd>+<kbd>C</kbd> / <kbd>V</kbd> 复制 / 粘贴</div>
+      <div><kbd>Ctrl</kbd>+<kbd>D</kbd> 原地重复</div>
+      <div><kbd>Ctrl</kbd>+<kbd>E</kbd> 导出选区 MIDI</div>
+      <div><kbd>Delete</kbd> 删除选中音符</div>
+      <div><kbd>Esc</kbd> 清空选区</div>
+      <div><kbd>双击空白</kbd> 加一个音符</div>
+      <div><kbd>右键音符</kbd> 删除</div>
+      <div><kbd>Alt</kbd>+拖动 临时关闭吸附</div>
+      <div><kbd>Shift</kbd>+拖动 追加选择</div>
+    </div>
+    <p class="helptip">源 MIDI 永远只读；所有改动都另存到新文件。「静音/独奏」影响显示与导出；试听会按当前静音/独奏从 MIDI 重新合成。</p>
+  </div>
+</div>
+
+<script src="/web/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,151 @@
+"""The two-way channel between the window and the agent.
+
+Why this exists
+---------------
+MCP is request/response from the agent outward. It has no path for "the human
+clicked something and wants the agent to know". Elicitation is also
+server-initiated. So the other half has to be built: a local mailbox the agent
+can block on.
+
+Two directions:
+  agent -> window : POST /api/say        (shows up in the chat pane)
+  window -> agent : POST /api/say {from:human}
+                    GET  /api/inbox?since=N&wait=25   (long-poll, blocks)
+
+The UI needs a plain URL it can open, so this module also brings up the server
+if it isn't running yet.
+"""
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import webbrowser
+from pathlib import Path
+
+from .config import Paths
+
+DEFAULT_PORTS = tuple(range(8770, 8782))
+
+
+# ────────────────────────── transport ──────────────────────────
+def _alive(port: int, timeout: float = 0.6) -> bool:
+    try:
+        with urllib.request.urlopen(f'http://127.0.0.1:{port}/api/health',
+                                    timeout=timeout) as r:
+            return r.status == 200
+    except Exception:
+        return False
+
+
+class Client:
+    """Talks to a running server. Created with an explicit port or by discovery."""
+
+    def __init__(self, port: int, paths: Paths):
+        self.port = port
+        self.paths = paths
+
+    # ---- state file helpers ----
+    @property
+    def _state_file(self) -> Path:
+        return self.paths.data / 'room_state.json'
+
+    def read_state(self) -> dict:
+        try:
+            return json.loads(self._state_file.read_text(encoding='utf-8'))
+        except Exception:
+            return {}
+
+    def write_state(self, d: dict) -> None:
+        self._state_file.parent.mkdir(parents=True, exist_ok=True)
+        self._state_file.write_text(json.dumps(d, ensure_ascii=False, indent=2),
+                                    encoding='utf-8')
+
+    # ---- HTTP ----
+    def get(self, path: str, timeout: float = 60):
+        with urllib.request.urlopen(f'http://127.0.0.1:{self.port}{path}',
+                                    timeout=timeout) as r:
+            return json.loads(r.read().decode('utf-8'))
+
+    def post(self, path: str, body: dict, timeout: float = 60):
+        data = json.dumps(body, ensure_ascii=False).encode('utf-8')
+        req = urllib.request.Request(f'http://127.0.0.1:{self.port}{path}',
+                                     data=data,
+                                     headers={'Content-Type': 'application/json'})
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return json.loads(r.read().decode('utf-8'))
+
+    # ---- verbs ----
+    def say(self, text: str, frm: str = 'ai', kind: str = 'text', payload=None) -> dict:
+        res = self.post('/api/say', {'from': frm, 'text': text,
+                                     'kind': kind, 'payload': payload})
+        return res['message']
+
+    def listen(self, wait: float = 30, since: int | None = None):
+        """Return (messages, timed_out). Blocks up to `wait` seconds."""
+        if since is None:
+            since = int(self.read_state().get('last_seen') or 0)
+        res = self.get(f'/api/inbox?since={since}&wait={int(min(55, wait))}',
+                       timeout=min(55, wait) + 15)
+        if res.get('messages'):
+            st = self.read_state()
+            st['last_seen'] = res['seq']
+            self.write_state(st)
+        return res.get('messages') or [], bool(res.get('timed_out'))
+
+
+# ────────────────────────── discovery / launch ──────────────────────────
+def find_port(paths: Paths, ports=DEFAULT_PORTS) -> int | None:
+    st = {}
+    try:
+        st = json.loads((paths.data / 'room_state.json').read_text(encoding='utf-8'))
+    except Exception:
+        pass
+    p = st.get('port')
+    if p and _alive(int(p)):
+        return int(p)
+    for port in ports:
+        if _alive(port):
+            return port
+    return None
+
+
+def ensure_server(paths: Paths, host='127.0.0.1', ports=DEFAULT_PORTS) -> tuple[Client, bool]:
+    """Return (client, freshly_started). Starts a detached server if needed."""
+    port = find_port(paths, ports)
+    if port:
+        return Client(port, paths), False
+
+    creationflags = 0
+    if os.name == 'nt':
+        creationflags = 0x00000008 | 0x00000200   # DETACHED_PROCESS | NEW_PROCESS_GROUP
+    cmd = [sys.executable, '-m', 'studio.cli', 'serve',
+           '--root', str(paths.root), '--port', str(ports[0])]
+    proc = subprocess.Popen(cmd, cwd=str(paths.root), creationflags=creationflags,
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                            stdin=subprocess.DEVNULL)
+    for _ in range(80):
+        time.sleep(0.25)
+        p = find_port(paths, ports)
+        if p:
+            c = Client(p, paths)
+            c.write_state({'port': p, 'pid': proc.pid, 'opened_at': time.time()})
+            return c, True
+    raise SystemExit('server did not come up; check that no other process holds '
+                     f'ports {ports[0]}-{ports[-1]}')
+
+
+def open_window(paths: Paths, *, say: str | None = None,
+                browser: bool = True) -> tuple[str, bool, Client]:
+    client, fresh = ensure_server(paths)
+    url = f'http://127.0.0.1:{client.port}/'
+    if browser:
+        webbrowser.open(url)
+    if say:
+        client.say(say)
+    return url, fresh, client

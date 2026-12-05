@@ -1,0 +1,40 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "aimusic-studio"
+version = "0.3.0"
+description = "A local MIDI workspace that an AI agent and a human can drive together — piano roll, velocity editor, multi-track timeline, a two-way chat channel, and one operation layer shared by CLI, MCP and the browser."
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+authors = [{ name = "aimusic-studio contributors" }]
+keywords = ["midi", "daw", "agent", "mcp", "music", "piano-roll"]
+classifiers = [
+  "Development Status :: 4 - Beta",
+  "Environment :: Web Environment",
+  "Intended Audience :: End Users/Desktop",
+  "License :: OSI Approved :: MIT License",
+  "Programming Language :: Python :: 3",
+  "Topic :: Multimedia :: Sound/Audio :: MIDI",
+]
+dependencies = ["mido>=1.3"]
+
+[project.optional-dependencies]
+preview = ["numpy>=1.24"]
+dev = ["pytest>=7", "playwright>=1.40"]
+
+[project.scripts]
+aimusic-studio = "studio.cli:main"
+
+[project.urls]
+Homepage = "https://github.com/AxelBeary/aimusic-studio"
+Source = "https://github.com/AxelBeary/aimusic-studio"
+
+[tool.setuptools]
+package-dir = { "" = "src" }
+packages = ["studio"]
+
+[tool.setuptools.package-data]
+studio = ["web/*"]
