@@ -1,0 +1,116 @@
+"""Tests for the CLI/MCP engine (the non-HTTP writing path)."""
+import sys
+from pathlib import Path
+
+import mido
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from studio import engine  # noqa: E402
+from studio.config import resolve  # noqa: E402
+
+
+def build(path):
+    mid = mido.MidiFile(ticks_per_beat=480)
+    meta = mido.MidiTrack()
+    mid.tracks.append(meta)
+    meta.append(mido.MetaMessage('set_tempo', tempo=mido.bpm2tempo(120), time=0))
+    meta.append(mido.MetaMessage('time_signature', numerator=4, denominator=4, time=0))
+    tr = mido.MidiTrack()
+    mid.tracks.append(tr)
+    tr.append(mido.MetaMessage('track_name', name='Lead', time=0))
+    tr.append(mido.Message('program_change', program=0, channel=0, time=0))
+    for pitch, start in ((60, 0), (64, 480), (67, 960)):
+        tr.append(mido.Message('note_on', note=pitch, velocity=90,
+                               time=start - (0 if pitch == 60 else 0)))
+    # rebuild with clean deltas (the loop above is only a placeholder)
+    mid = mido.MidiFile(ticks_per_beat=480)
+    meta = mido.MidiTrack()
+    mid.tracks.append(meta)
+    meta.append(mido.MetaMessage('set_tempo', tempo=mido.bpm2tempo(120), time=0))
+    meta.append(mido.MetaMessage('time_signature', numerator=4, denominator=4, time=0))
+    tr = mido.MidiTrack()
+    mid.tracks.append(tr)
+    tr.append(mido.MetaMessage('track_name', name='Lead', time=0))
+    tr.append(mido.Message('program_change', program=0, channel=0, time=0))
+    events = []
+    for pitch, start in ((60, 0), (64, 480), (67, 960)):
+        events.append((start, 1, pitch))
+        events.append((start + 240, 0, pitch))
+    events.sort()
+    prev = 0
+    for tick, on, pitch in events:
+        tr.append(mido.Message('note_on' if on else 'note_off', note=pitch,
+                               velocity=90 if on else 0, time=tick - prev))
+        prev = tick
+    mid.save(str(path))
+    return path
+
+
+@pytest.fixture
+def eng(tmp_path):
+    build(tmp_path / 'song.mid')
+    return engine.Engine(resolve(tmp_path))
+
+
+def test_find_and_summary(eng):
+    piece = eng.find('song')
+    s = eng.summary(piece)
+    assert s['note_count'] == 3
+    assert s['tracks'][0]['name'] == 'Lead'
+
+
+def test_transform_writes_new_file_and_keeps_source(eng, tmp_path):
+    before = (tmp_path / 'song.mid').read_bytes()
+    res = eng.transform('song', 'transpose', {'semitones': 12},
+                        {'tracks': [1]})
+    assert res['ok'] and res['updated'] == 3
+    assert (tmp_path / 'song.mid').read_bytes() == before
+    out = eng.doc(res['path'])
+    assert sorted(n[2] for t in out['tracks'] for n in t['notes']) == [72, 76, 79]
+
+
+def test_transform_rejects_empty_selection(eng):
+    with pytest.raises(ValueError):
+        eng.transform('song', 'transpose', {'semitones': 1}, {'tracks': [0]})
+
+
+def test_set_cc_writes_lane(eng):
+    res = eng.set_cc('song', 1, 1, [[0, 0], [480, 64]])
+    assert res['cc_tracks'] == 1
+    mid = mido.MidiFile(res['path'])
+    ccs = [m.value for m in mid.tracks[1]
+           if m.type == 'control_change' and m.control == 1]
+    assert ccs == [0, 64]
+
+
+def test_edit_meta_replaces_tempo_and_markers(eng):
+    res = eng.edit_meta('song', {'tempo': [{'tick': 0, 'bpm': 90}],
+                                 'markers': [{'tick': 0, 'text': 'intro'}]})
+    assert res['meta_events'] == 2
+    mid = mido.MidiFile(res['path'])
+    tempos = [round(6e7 / m.tempo) for m in mid.tracks[0] if m.type == 'set_tempo']
+    assert tempos == [90]
+    marks = [m.text for m in mid.tracks[0] if m.type == 'marker']
+    assert marks == ['intro']
+
+
+def test_edit_meta_requires_something(eng):
+    with pytest.raises(ValueError):
+        eng.edit_meta('song', {})
+
+
+def test_history_links_saved_versions(eng):
+    from studio import project
+    eng.transform('song', 'transpose', {'semitones': 2}, {'tracks': [1]})
+    project.record_save(eng.paths.data, 'song', str(eng.paths.root / 'song.mid'),
+                        'edits/x', {'updated': 3})
+    hist = eng.history('song')
+    assert hist['source'] == 'song'
+    assert hist['versions'][-1]['piece_id'] == 'edits/x'
+
+
+def test_stems_without_synth_reports_cleanly(eng):
+    res = eng.stems('song')
+    assert res['ok'] is False
+    assert 'FluidSynth' in res['detail'] or 'SoundFont' in res['detail']

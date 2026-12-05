@@ -17,4 +17,4 @@ server      : local HTTP server (static UI + JSON API + audio)
 mcp_server  : the same tools exposed over MCP stdio
 cli         : `aimusic-studio` entry point
 """
-__version__ = '0.3.0'
+__version__ = '0.5.0'

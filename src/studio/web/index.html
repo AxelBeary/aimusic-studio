@@ -110,8 +110,52 @@
         <option value="duprange">把选区复制到选区末尾（反复）</option>
         <option value="delrange">删除选区这段时间</option>
       </optgroup>
+      <optgroup label="编排">
+        <option value="clip-create">用选区建 Clip</option>
+        <option value="clip-del">删除播放头处 Clip（含音符）</option>
+        <option value="clip-rename">重命名播放头处 Clip</option>
+        <option value="section-create">用选区建段落…</option>
+        <option value="section-panel">段落面板…</option>
+      </optgroup>
+      <optgroup label="鼓">
+        <option value="drums">鼓格编辑器…</option>
+      </optgroup>
     </select>
     <button id="btnHelp" title="快捷键与说明（?）">?</button>
+  </div>
+
+  <div class="bar sub tools">
+    <button id="btnRec" title="录音：把 MIDI 输入弹的音符写进当前轨">⏺ 录音</button>
+    <label class="chk" title="按拍子打点（走 tempo map）"><input type="checkbox" id="metroChk"><span>节拍器</span></label>
+    <button id="btnMidi" title="连接 MIDI 键盘 / 控制器（Web MIDI）">🎹 MIDI 输入</button>
+    <select id="midiIn" hidden title="选择输入设备"></select>
+    <label class="chk"><input type="checkbox" id="monChk" checked><span>监听</span></label>
+    <label class="chk" title="不用音频文件，直接用 WebAudio 实时合成整曲（简易音色）">
+      <input type="checkbox" id="rtChk"><span>实时</span>
+    </label>
+    <label class="chk" title="五线谱视图（按第一可见轨）">
+      <input type="checkbox" id="scoreChk"><span>乐谱</span>
+    </label>
+    <span class="sep"></span>
+    <label class="zoom"><span>车道</span>
+      <select id="laneSel">
+        <option value="velocity" selected>力度</option>
+        <option value="1">CC1 调制</option>
+        <option value="2">CC2 呼吸</option>
+        <option value="7">CC7 音量</option>
+        <option value="10">CC10 声像</option>
+        <option value="11">CC11 表情</option>
+        <option value="64">CC64 延音</option>
+        <option value="71">CC71 共鸣</option>
+        <option value="74">CC74 亮度</option>
+        <option value="PB">弯音轮</option>
+      </select>
+    </label>
+    <span class="sep"></span>
+    <button id="btnMixer" title="轨道音量/声像/静音/独奏 + 混音试听">混音</button>
+    <button id="btnMeta" title="tempo / 拍号 / 标记 编辑">时间/调性</button>
+    <button id="btnStems" title="按轨渲染 WAV + 混缩">分轨</button>
+    <button id="btnVersions" title="这份曲子的另存版本历史">版本</button>
   </div>
 </header>
 
@@ -180,6 +224,14 @@
 <div id="hint" class="hint"></div>
 <audio id="audio" preload="auto"></audio>
 
+<div id="dlg" class="modal" hidden>
+  <div class="modalbox">
+    <h2><span id="dlgTitle"></span><button id="dlgClose" class="close">×</button></h2>
+    <div id="dlgBody"></div>
+    <div id="dlgActions" class="row"></div>
+  </div>
+</div>
+
 <div id="help" class="modal" hidden>
   <div class="modalbox">
     <h2>快捷键 / 用法 <button id="btnHelpClose" class="close">×</button></h2>
@@ -204,6 +256,10 @@
       <div><kbd>右键音符</kbd> 删除</div>
       <div><kbd>Alt</kbd>+拖动 临时关闭吸附</div>
       <div><kbd>Shift</kbd>+拖动 追加选择</div>
+      <div><kbd>R</kbd> 录音（MIDI 输入写进当前轨）</div>
+      <div><kbd>M</kbd> 节拍器开关</div>
+      <div>车道 <kbd>CC1/7/10/11/64/PB</kbd> 可画、可拖、右键删点</div>
+      <div>双击 CC 车道空白 = 加一个控制点</div>
     </div>
     <p class="helptip">源 MIDI 永远只读；所有改动都另存到新文件。「静音/独奏」影响显示与导出；试听会按当前静音/独奏从 MIDI 重新合成。</p>
   </div>

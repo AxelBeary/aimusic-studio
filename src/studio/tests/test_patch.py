@@ -160,3 +160,67 @@ def test_save_edited_still_works(sample, tmp_path):
     assert res['applied'] == 1
     hit = [x for x in notes_of(out) if x['start_tick'] == 0][0]
     assert hit['velocity'] == 44
+
+
+def test_cc_lane_is_replaced(tmp_path):
+    src = build_midi(tmp_path / 'in.mid', [(60, 0, 480, 80)])
+    out = tmp_path / 'o.mid'
+    res = save_patch(src, {'cc_edits': [{'index': 0, 'controller': 1,
+                                         'points': [[0, 10], [480, 100]]}]}, out)
+    assert res['cc_tracks'] == 1
+    mid = mido.MidiFile(str(out))
+    tick, got = 0, []
+    for m in mid.tracks[0]:
+        tick += m.time
+        if m.type == 'control_change' and m.control == 1:
+            got.append((tick, m.value))
+    assert got == [(0, 10), (480, 100)]
+
+
+def test_pitch_bend_lane(tmp_path):
+    src = build_midi(tmp_path / 'in.mid', [(60, 0, 480, 80)])
+    out = tmp_path / 'o.mid'
+    save_patch(src, {'cc_edits': [{'index': 0, 'controller': 'PB',
+                                   'points': [[0, 9000]]}]}, out)
+    mid = mido.MidiFile(str(out))
+    bends = [m.pitch for m in mid.tracks[0] if m.type == 'pitchwheel']
+    assert bends == [808]
+
+
+def test_meta_edits_replace_tempo_and_signature(tmp_path):
+    src = build_midi(tmp_path / 'in.mid', [(60, 0, 480, 80)])
+    out = tmp_path / 'o.mid'
+    res = save_patch(src, {'meta_edits': {
+        'tempo': [{'tick': 0, 'bpm': 90}, {'tick': 960, 'bpm': 60}],
+        'time_signatures': [{'tick': 0, 'numerator': 3, 'denominator': 4}],
+        'markers': [{'tick': 0, 'text': 'intro'}],
+    }}, out)
+    assert res['meta_events'] == 4
+    doc = read_notes(out)
+    assert doc['tpb'] == 480
+    mid = mido.MidiFile(str(out))
+    tempos = [round(6e7 / m.tempo) for m in mid.tracks[0] if m.type == 'set_tempo']
+    assert tempos == [90, 60]
+    sigs = [(m.numerator, m.denominator) for m in mid.tracks[0]
+            if m.type == 'time_signature']
+    assert sigs == [(3, 4)]
+    marks = [m.text for m in mid.tracks[0] if m.type == 'marker']
+    assert marks == ['intro']
+
+
+def test_meta_key_signature(tmp_path):
+    src = build_midi(tmp_path / 'in.mid', [(60, 0, 480, 80)])
+    out = tmp_path / 'o.mid'
+    save_patch(src, {'meta_edits': {'key_signatures': [{'tick': 0, 'fifths': 2}]}}, out)
+    mid = mido.MidiFile(str(out))
+    keys = [m.key for m in mid.tracks[0] if m.type == 'key_signature']
+    assert keys == ['D']
+
+
+def test_cc_edit_out_of_range_track_is_rejected(tmp_path):
+    src = build_midi(tmp_path / 'in.mid', [(60, 0, 480, 80)])
+    out = tmp_path / 'o.mid'
+    with pytest.raises(ValueError):
+        save_patch(src, {'cc_edits': [{'index': 9, 'controller': 1, 'points': []}]}, out)
+    assert not out.exists()
+

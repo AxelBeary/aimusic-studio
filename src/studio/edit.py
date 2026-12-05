@@ -118,6 +118,8 @@ def _normalize_patch(patch: dict) -> dict:
         'deletes': [str(x) for x in (patch.get('deletes') or [])],
         'adds': list(patch.get('adds') or []),
         'track_edits': list(patch.get('track_edits') or []),
+        'cc_edits': list(patch.get('cc_edits') or []),
+        'meta_edits': dict(patch.get('meta_edits') or {}),
     }
     for key in ('updates', 'adds', 'track_edits'):
         for item in out[key]:
@@ -133,8 +135,108 @@ def _normalize_patch(patch: dict) -> dict:
         for f in ('track', 'start_tick', 'duration_ticks', 'pitch', 'velocity'):
             if f not in item:
                 raise ValueError(f'every add needs {f}')
+    for item in out['cc_edits']:
+        if not isinstance(item, dict) or 'index' not in item or 'controller' not in item:
+            raise ValueError('every cc_edit needs index, controller and points')
+        if not isinstance(item.get('points'), list):
+            raise ValueError('cc_edit.points must be a list of [tick, value]')
+    if out['meta_edits'] and not isinstance(out['meta_edits'], dict):
+        raise ValueError('meta_edits must be an object')
     return out
 
+
+
+_KEY_BY_FIFTHS = ['Cb', 'Gb', 'Db', 'Ab', 'Eb', 'Bb', 'F', 'C',
+                  'G', 'D', 'A', 'E', 'B', 'F#', 'C#']
+
+
+def _lane_events(controller, value, channel):
+    """One CC / pitch-bend event for (controller, 0..127 or 0..16383)."""
+    if str(controller).upper() == 'PB':
+        return mido.Message('pitchwheel', channel=channel,
+                            pitch=max(-8192, min(8191, int(value) - 8192)), time=0)
+    c = max(0, min(127, int(controller)))
+    v = max(0, min(127, int(value)))
+    return mido.Message('control_change', channel=channel, control=c, value=v, time=0)
+
+
+def _apply_cc_edits(cc_edits, flat_by_track):
+    """Replace one controller lane on one track with the given points."""
+    touched = set()
+    for item in cc_edits:
+        ti = int(item['index'])
+        flat = flat_by_track.get(ti)
+        if flat is None:
+            raise ValueError(f'cc_edit: track index {ti} out of range')
+        controller = item['controller']
+        is_pb = str(controller).upper() == 'PB'
+        ch = int(item.get('channel', _dominant_channel(flat)))
+        if is_pb:
+            keep = [p for p in flat if p[1].type != 'pitchwheel' or p[1].channel != ch]
+        else:
+            c = int(controller)
+            keep = [p for p in flat
+                    if not (p[1].type == 'control_change' and p[1].channel == ch
+                            and p[1].control == c)]
+        points = []
+        for pair in item['points']:
+            try:
+                tick, value = int(pair[0]), int(pair[1])
+            except (TypeError, IndexError, ValueError):
+                raise ValueError('cc_edit points must be [tick, value] pairs')
+            points.append((max(0, tick), value))
+        points.sort(key=lambda p: p[0])
+        for tick, value in points:
+            keep.append([tick, _lane_events(controller, value, ch)])
+        flat_by_track[ti] = keep
+        touched.add(ti)
+    return len(touched)
+
+
+def _apply_meta_edits(meta, flat_by_track):
+    """Replace whole event families (tempo / time sig / markers / key)."""
+    if not meta:
+        return 0
+    kinds = {
+        'tempo': 'set_tempo',
+        'time_signatures': 'time_signature',
+        'markers': 'marker',
+        'key_signatures': 'key_signature',
+    }
+    if not flat_by_track:
+        return 0
+    host = 0
+    applied = 0
+    for key, msg_type in kinds.items():
+        if key not in meta:
+            continue
+        entries = meta[key] or []
+        for ti, flat in flat_by_track.items():
+            flat_by_track[ti] = [p for p in flat if p[1].type != msg_type]
+        host_flat = flat_by_track[host]
+        for e in entries:
+            tick = max(0, int(e.get('tick') or 0))
+            if key == 'tempo':
+                bpm = float(e.get('bpm') or 120.0)
+                if bpm <= 0:
+                    raise ValueError('tempo must be > 0')
+                msg = mido.MetaMessage('set_tempo', tempo=int(round(60e6 / bpm)), time=0)
+            elif key == 'time_signatures':
+                num = max(1, int(e.get('numerator') or 4))
+                den = max(1, int(e.get('denominator') or 4))
+                msg = mido.MetaMessage('time_signature', numerator=num,
+                                       denominator=den, time=0)
+            elif key == 'markers':
+                msg = mido.MetaMessage('marker', text=str(e.get('text') or '')[:120],
+                                       time=0)
+            else:
+                fifth = max(-7, min(7, int(e.get('fifths') if e.get('fifths') is not None
+                                           else 0)))
+                name = _KEY_BY_FIFTHS[fifth + 7]
+                msg = mido.MetaMessage('key_signature', key=name, time=0)
+            host_flat.append([tick, msg])
+            applied += 1
+    return applied
 
 def save_patch(src, patch, out_path) -> dict:
     """Apply one all-or-nothing patch and write a NEW file.
@@ -209,6 +311,10 @@ def save_patch(src, patch, out_path) -> dict:
                     flat.append([0, mido.Message('control_change', channel=ch,
                                                  control=cc, value=val, time=0)])
 
+    # --- controller lanes and file-wide meta -------------------------
+    cc_tracks = _apply_cc_edits(p['cc_edits'], flat_by_track)
+    meta_count = _apply_meta_edits(p['meta_edits'], flat_by_track)
+
     # --- deletes -----------------------------------------------------
     deleted = 0
     for nid in p['deletes']:
@@ -268,6 +374,8 @@ def save_patch(src, patch, out_path) -> dict:
     mid.save(str(out_path))
     return {'ok': True, 'path': str(out_path), 'bytes': out_path.stat().st_size,
             'updated': updated, 'added': added, 'deleted': deleted,
+            'cc_tracks': cc_tracks, 'meta_events': meta_count,
+            'track_edits': len(touched),
             'tracks_touched': len(touched | {int(a['track']) for a in p['adds']})}
 
 

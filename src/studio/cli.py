@@ -296,6 +296,68 @@ def cmd_set_track(args):
     return 0
 
 
+def _points(spec: str) -> list[list[int]]:
+    """'0:0,480:100' -> [[0, 0], [480, 100]]."""
+    out = []
+    for part in str(spec or '').split(','):
+        part = part.strip()
+        if not part:
+            continue
+        bits = part.replace('=', ':').split(':')
+        if len(bits) != 2:
+            raise SystemExit(f'--points wants tick:value pairs, got {part!r}')
+        out.append([int(bits[0]), int(bits[1])])
+    return out
+
+
+def cmd_cc(args):
+    eng = _engine(args)
+    piece = eng.find(args.piece)
+    res = eng.set_cc(piece, args.track, args.controller, _points(args.points),
+                     out=args.out, out_dir=args.out_dir)
+    print(json.dumps(res, ensure_ascii=False, indent=2))
+    return 0
+
+
+def cmd_meta(args):
+    eng = _engine(args)
+    meta = {}
+    if args.tempo:
+        meta['tempo'] = [{'tick': int(t), 'bpm': float(b)}
+                         for t, b in (p.replace('=', ':').split(':') for p in args.tempo)]
+    if args.sig:
+        sigs = []
+        for part in args.sig:
+            tick, _, frac = part.partition(':')
+            num, _, den = frac.partition('/')
+            sigs.append({'tick': int(tick), 'numerator': int(num),
+                         'denominator': int(den or 4)})
+        meta['time_signatures'] = sigs
+    if args.marker:
+        meta['markers'] = []
+        for part in args.marker:
+            tick, _, text = part.partition(':')
+            meta['markers'].append({'tick': int(tick), 'text': text})
+    if not meta:
+        raise SystemExit('give at least one of --tempo / --sig / --marker')
+    res = eng.edit_meta(eng.find(args.piece), meta, out=args.out, out_dir=args.out_dir)
+    print(json.dumps(res, ensure_ascii=False, indent=2))
+    return 0
+
+
+def cmd_history(args):
+    eng = _engine(args)
+    print(json.dumps(eng.history(args.piece), ensure_ascii=False, indent=2))
+    return 0
+
+
+def cmd_stems(args):
+    eng = _engine(args)
+    res = eng.stems(eng.find(args.piece))
+    print(json.dumps(res, ensure_ascii=False, indent=2))
+    return 0 if res.get('ok') else 1
+
+
 def cmd_offset(args):
     eng = _engine(args)
     print(json.dumps(eng.offset(eng.find(args.piece), force=args.force),
@@ -457,6 +519,36 @@ def main(argv=None):
     p.add_argument('--out')
     p.add_argument('--out-dir')
     p.set_defaults(f=cmd_set_track)
+
+    p = _sub('cc', help='replace one CC / pitch-bend lane and write a new MIDI')
+    p.add_argument('piece')
+    p.add_argument('--track', type=int, required=True)
+    p.add_argument('--controller', required=True,
+                   help='0-127, or PB for pitch bend')
+    p.add_argument('--points', required=True,
+                   help='tick:value pairs, e.g. 0:0,480:64')
+    p.add_argument('--out')
+    p.add_argument('--out-dir')
+    p.set_defaults(f=cmd_cc)
+
+    p = _sub('meta', help='replace tempo / time signatures / markers')
+    p.add_argument('piece')
+    p.add_argument('--tempo', action='append',
+                   help='tick:bpm, repeatable (replaces the whole tempo map)')
+    p.add_argument('--sig', action='append',
+                   help='tick:num/den, repeatable')
+    p.add_argument('--marker', action='append', help='tick:text, repeatable')
+    p.add_argument('--out')
+    p.add_argument('--out-dir')
+    p.set_defaults(f=cmd_meta)
+
+    p = _sub('history', help='saved-version history of one piece')
+    p.add_argument('piece')
+    p.set_defaults(f=cmd_history)
+
+    p = _sub('stems', help='render one WAV per track + a mixdown')
+    p.add_argument('piece')
+    p.set_defaults(f=cmd_stems)
 
     p = _sub('offset', help='estimate the audio <-> MIDI time offset')
     p.add_argument('piece')

@@ -163,7 +163,8 @@ def _bars(time_sigs, tempos, tpb, t2s, duration):
             if start > duration + 1e-6:
                 return bars
             end = t2s(t + bar_ticks)
-            bars.append([len(bars), round(start, 4), round(end - start, 4), num, den])
+            bars.append([len(bars), round(start, 4), round(end - start, 4), num, den,
+                         int(t), int(t + bar_ticks)])
             t += bar_ticks
             if nxt is None and end > duration + 1e-6:
                 break
@@ -175,6 +176,8 @@ def _track_info(tr, ti, t2s, tpb):
     notes, warnings = [], []
     programs: dict[int, int] = {}
     controls: dict[int, dict[int, int]] = {}
+    # full CC / pitch-bend lanes: {"7": [[tick, value], ...], "PB": [[tick, 8192], ...]}
+    lanes: dict[str, list[list[int]]] = {}
     name = tr.name or ''
     last_event_tick = 0
     for mi, msg in enumerate(tr):
@@ -184,6 +187,18 @@ def _track_info(tr, ti, t2s, tpb):
             programs[msg.channel] = msg.program
         elif msg.type == 'control_change':
             controls.setdefault(msg.channel, {})[msg.control] = msg.value
+            lane = lanes.setdefault(str(msg.control), [])
+            if lane and lane[-1][0] == tick:
+                lane[-1][1] = msg.value
+            else:
+                lane.append([int(tick), int(msg.value)])
+        elif msg.type == 'pitchwheel':
+            lane = lanes.setdefault('PB', [])
+            val = int(msg.pitch) + 8192
+            if lane and lane[-1][0] == tick:
+                lane[-1][1] = val
+            else:
+                lane.append([int(tick), val])
         elif msg.type == 'note_on' and msg.velocity > 0:
             key = (msg.channel, msg.note)
             if key in open_notes:
@@ -229,6 +244,7 @@ def _track_info(tr, ti, t2s, tpb):
         'volume': cc.get(7, 100),
         'pan': cc.get(10, 64),
         'programs': sorted(set(programs.values())),
+        'cc': {k: v for k, v in lanes.items() if v},
         'notes': notes,
     }, warnings
 

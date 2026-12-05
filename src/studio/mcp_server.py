@@ -141,7 +141,41 @@ TOOLS = [
      'description': 'Render the current MIDI to a preview WAV (seconds, not a master).',
      'inputSchema': {'type': 'object', 'required': ['piece'], 'properties': {
          'piece': {'type': 'string'}}}},
-]
+    {'name': 'set_cc',
+     'description': 'Replace one controller lane (CC 0-127 or "PB" pitch bend) '
+                    'on a track and write a NEW midi file. points: [[tick, value], ...]',
+     'inputSchema': {'type': 'object', 'required': ['piece', 'track', 'controller',
+                                                    'points'],
+                     'properties': {'piece': {'type': 'string'},
+                                    'track': {'type': 'integer'},
+                                    'controller': {'type': 'string'},
+                                    'points': {'type': 'array'},
+                                    'out': {'type': 'string'}}}},
+    {'name': 'edit_meta',
+     'description': 'Replace the file-wide tempo map, time signatures or markers and '
+                    'write a NEW midi file. Each family you pass replaces ALL of that '
+                    'event type (pass the complete list you want).',
+     'inputSchema': {'type': 'object', 'required': ['piece'], 'properties': {
+         'piece': {'type': 'string'},
+         'tempo': {'type': 'array', 'items': {'type': 'object'},
+                   'description': '[{tick, bpm}]'},
+         'time_signatures': {'type': 'array', 'items': {'type': 'object'},
+                             'description': '[{tick, numerator, denominator}]'},
+         'markers': {'type': 'array', 'items': {'type': 'object'},
+                     'description': '[{tick, text}]'},
+         'out': {'type': 'string'}}}},
+    {'name': 'history',
+     'description': 'Saved-version history of a piece (timestamp, counts, piece id).',
+     'inputSchema': {'type': 'object', 'required': ['piece'],
+                     'properties': {'piece': {'type': 'string'}}}},
+    {'name': 'render_stems',
+     'description': 'Render one WAV per note-bearing track plus a mixdown (needs '
+                    'FluidSynth + soundfont). Returns file paths.',
+     'inputSchema': {'type': 'object', 'required': ['piece'], 'properties': {
+         'piece': {'type': 'string'},
+         'mute': {'type': 'array', 'items': {'type': 'integer'}},
+         'solo': {'type': 'array', 'items': {'type': 'integer'}}}}},
+];
 
 
 def _text(s: str) -> dict:
@@ -239,6 +273,26 @@ def call(name: str, args: dict) -> dict:
         if not res.get('edits'):
             return _text('no unsaved edits in the window right now')
         return _j(res)
+
+    if name == 'set_cc':
+        return _j(eng.set_cc(args['piece'], args['track'], args['controller'],
+                             args['points'], out=args.get('out')))
+
+    if name == 'edit_meta':
+        meta = {}
+        for key in ('tempo', 'time_signatures', 'markers'):
+            if args.get(key):
+                meta[key] = args[key]
+        if not meta:
+            return _text('give at least one of tempo / time_signatures / markers')
+        return _j(eng.edit_meta(args['piece'], meta, out=args.get('out')))
+
+    if name == 'history':
+        return _j(eng.history(args['piece']))
+
+    if name == 'render_stems':
+        return _j(eng.stems(args['piece'], mute=args.get('mute') or [],
+                            solo=args.get('solo')))
 
     if name == 'offset':
         return _j(eng.offset(args['piece'], force=bool(args.get('force'))))

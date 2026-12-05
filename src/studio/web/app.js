@@ -19,6 +19,14 @@
     hidden: {}, muted: {}, solo: null,
     filterProgram: null, filterText: '',
     tool: 'select',
+    // CC / 弯音车道
+    lane: 'velocity', ccEdit: {}, ccDirty: {}, ccDrag: null,
+    // 录音 / MIDI 输入 / 节拍器
+    rec: null, metroIdx: 0, metroOn: false,
+    regions: [], sections: [], regionSeq: 0, regionDrag: null,
+    view: 'roll', notation: null,
+    midi: { access: null, inputs: [], active: null },
+    bpmAtBeat: 0,
     offset: 0, audioIsPreview: false,
     tmTicks: [0], tmSecs: [0], bpmAt: [120],
     _wantScrollPlayhead: true
@@ -177,14 +185,29 @@
         });
         state._conflictNoticed = false;
         state.detectedKey = null;
-        state.trackOff = {}; state.hidden = {}; state.muted = {}; state.solo = null;
+        state.ccEdit = {}; state.ccDirty = {};
+        state.rec = null;
+        var st = doc.settings || {};
+        state.regions = (st.regions || []).slice();
+        state.sections = (st.sections || []).slice();
+        state.regionSeq = state.regions.length + 1;
+        state.trackOff = {};
+        state.hidden = st.hidden || {};
+        state.muted = st.muted || {};
+        state.solo = st.solo || null;
         state.filterProgram = null; state.filterText = '';
         $('filterText').value = '';
         $('filterInst').value = '';
         buildTempoIndex();
+        rebuildBeats();
         state.offset = +(doc.offset || 0);
         state.audioIsPreview = false;
-        if (doc.has_audio) { audio.src = doc.wav; audio.load(); }
+        state.peaks = null;
+        if (doc.has_audio) {
+          audio.src = doc.wav;
+          audio.load();
+          loadPeaks(doc.id);
+        }
         else { audio.removeAttribute('src'); audio.load(); }
         fitPitch();
         buildTracks();
@@ -194,6 +217,65 @@
         hint(doc.title + ' · ' + fmtTime(doc.duration) + ' · ' +
              doc.tracks.length + ' 轨 · ' + doc.note_count + ' 音符');
       }).catch(function (e) { hint('载入失败：' + e.message, true); });
+  }
+
+  // 波形优先用浏览器解码（mp3/ogg/flac 都行），失败再退回服务端 peaks.py（只支持 wav）
+  function loadPeaks(id) {
+    var url = '/audio/' + encodeURIComponent(id);
+    fetch(url).then(function (r) {
+      if (!r.ok) throw new Error('no audio');
+      return r.arrayBuffer();
+    }).then(function (buf) {
+      var ctx = _actx;
+      if (!ctx) { ctx = new (window.AudioContext || window.webkitAudioContext)(); _actx = ctx; }
+      return new Promise(function (resolve, reject) {
+        ctx.decodeAudioData(buf, resolve, reject);
+      });
+    }).then(function (ab) {
+      var ch = ab.getChannelData(0);
+      var n = 1600, step = Math.max(1, Math.floor(ch.length / n));
+      var buckets = [];
+      for (var i = 0; i < n; i++) {
+        var a = i * step, b = Math.min(ch.length, a + step), mn = 0, mx = 0;
+        for (var j = a; j < b; j += 2) {
+          var v = ch[j];
+          if (v < mn) mn = v;
+          if (v > mx) mx = v;
+        }
+        buckets.push([+mn.toFixed(3), +mx.toFixed(3)]);
+      }
+        state.peaks = { ok: true, buckets: buckets, duration: ab.duration, source: 'browser' };
+      state.peaksErr = null;
+      drawTimeline();
+    }).catch(function (err) {
+      state.peaksErr = 'browser decode: ' + (err && err.message || err);
+      fetch('/api/peaks?id=' + encodeURIComponent(id)).then(function (r) { return r.json(); })
+        .then(function (res) {
+          if (!res || !res.ok || !res.buckets) {
+            state.peaksErr += ' / server: ' + (res && res.detail || 'no buckets');
+            return;
+          }
+          state.peaks = res;
+          drawTimeline();
+        }).catch(function (e2) { state.peaksErr += ' / ' + e2.message; });
+    });
+  }
+
+  function drawWaveform(ctx, W, H) {
+    var pk = state.peaks;
+    if (!pk || !pk.buckets || !pk.buckets.length) return;
+    var n = pk.buckets.length;
+    var dur = Math.max(0.001, state.doc.duration || pk.duration || 1);
+    var mid = H / 2, amp = (H - 30) / 2;
+    ctx.fillStyle = 'rgba(110,170,230,0.16)';
+    for (var i = 0; i < n; i++) {
+      var t0 = i / n * dur;
+      var x = t0 * state.pps;
+      if (x > W) break;
+      var mn = pk.buckets[i][0], mx = pk.buckets[i][1];
+      var h1 = Math.max(1, mx * amp), h2 = Math.max(1, -mn * amp);
+      ctx.fillRect(x, mid - h1, Math.max(1, W / n), h1 + h2);
+    }
   }
 
   function fitPitch() {
@@ -251,6 +333,25 @@
   function drawKeys() {
     var d = state.doc;
     if (!d) return;
+    if (state.view === 'score') {
+      var vh = $('rollScroll').clientHeight || 300;
+      var dp = dpr();
+      keysC.height = Math.round(vh * dp);
+      keysC.style.height = vh + 'px';
+      kctx.setTransform(dp, 0, 0, dp, 0, 0);
+      kctx.fillStyle = '#0b0f16';
+      kctx.fillRect(0, 0, KEY_W, vh);
+      kctx.strokeStyle = '#242c3a';
+      kctx.beginPath(); kctx.moveTo(KEY_W - .5, 0); kctx.lineTo(KEY_W - .5, vh); kctx.stroke();
+      kctx.fillStyle = '#4a5a72';
+      kctx.font = '11px ui-monospace, monospace';
+      var st = (state.notation && state.notation.staves) || [];
+      if (st.length >= 2) {
+        kctx.fillText('G 高音', 6, Math.round(vh * 0.30));
+        kctx.fillText('F 低音', 6, Math.round(vh * 0.72));
+      }
+      return;
+    }
     var sc = $('rollScroll');
     var H = state.viewH, rowH = state.rowH, lo = state.pitchLo;
     var top = sc.scrollTop || 0;
@@ -489,6 +590,7 @@
     tctx.clearRect(0, 0, W, H);
     tctx.fillStyle = '#0b0f16';
     tctx.fillRect(0, 0, W, H);
+    drawWaveform(tctx, W, H);
 
     // 标尺区
     var rulerH = 22;
@@ -510,11 +612,28 @@
       }
     }
 
+    // 段落（section）：通栏淡色带 + 标尺上的标签
+    (state.sections || []).forEach(function (s) {
+      var x0 = tickToSec(s.start_tick) * pps;
+      var x1 = tickToSec(s.end_tick) * pps;
+      if (x1 < 0 || x0 > W) return;
+      tctx.fillStyle = 'rgba(120,160,255,0.07)';
+      tctx.fillRect(x0, 0, Math.max(1, x1 - x0), H);
+      tctx.strokeStyle = 'rgba(120,160,255,0.45)';
+      tctx.beginPath(); tctx.moveTo(x0 + .5, 0); tctx.lineTo(x0 + .5, H); tctx.stroke();
+      if (x1 - x0 > 24) {
+        tctx.fillStyle = 'rgba(160,190,255,0.85)';
+        tctx.fillText(s.name + (s.role ? ' · ' + s.role : ''), x0 + 3, rulerH - 5);
+      }
+    });
+
     // 轨道泳道
     var tracks = visibleTracks();
     var laneH = Math.max(8, Math.min(26, (H - rulerH - 8) / Math.max(1, tracks.length)));
     var y = rulerH + 4;
+    state._lanes = {};
     tracks.forEach(function (t) {
+      state._lanes[trackKey(t)] = { y: y, h: laneH };
       var dim = state.solo !== null && trackKey(t) !== state.solo;
       tctx.globalAlpha = dim ? 0.35 : (state.muted[trackKey(t)] ? 0.4 : 1);
       tctx.fillStyle = 'rgba(255,255,255,0.02)';
@@ -534,6 +653,26 @@
       y += laneH;
     });
 
+    // Clip 区域：画在泳道里，可拖动
+    (state.regions || []).forEach(function (rg) {
+      var t = findTrackIndex(rg.track);
+      if (!t || !isVisible(t)) return;
+      var lane = state._lanes[trackKey(t)];
+      if (!lane) return;
+      var x0 = tickToSec(rg.start_tick) * pps;
+      var x1 = tickToSec(rg.end_tick) * pps;
+      if (x1 < 0 || x0 > W) return;
+      var drag = state.regionDrag && state.regionDrag.region.id === rg.id;
+      tctx.fillStyle = hexA(t.color, drag ? 0.30 : 0.16);
+      tctx.fillRect(x0, lane.y, Math.max(2, x1 - x0), lane.h - 1);
+      tctx.strokeStyle = drag ? '#f2b544' : t.color;
+      tctx.strokeRect(x0 + .5, lane.y + .5, Math.max(2, x1 - x0), lane.h - 2);
+      if (x1 - x0 > 30 && lane.h >= 12) {
+        tctx.fillStyle = 'rgba(255,255,255,0.75)';
+        tctx.fillText(rg.name || 'clip', x0 + 4, lane.y + lane.h / 2);
+      }
+    });
+
     // 循环区
     if (state.loopOn && state.loop) {
       tctx.fillStyle = 'rgba(79,182,165,0.14)';
@@ -545,6 +684,43 @@
     tctx.beginPath(); tctx.moveTo(state.playT * pps, 0);
     tctx.lineTo(state.playT * pps, H); tctx.stroke();
     tctx.lineWidth = 1;
+  }
+
+  function hexA(hex, a) {
+    var h = String(hex || '#888').replace('#', '');
+    if (h.length === 3) h = h[0] + h[0] + h[1] + h[1] + h[2] + h[2];
+    var n = parseInt(h, 16);
+    return 'rgba(' + ((n >> 16) & 255) + ',' + ((n >> 8) & 255) + ',' + (n & 255) + ',' + a + ')';
+  }
+
+  function regionAt(x, y) {
+    var lanes = state._lanes || {};
+    var best = null;
+    (state.regions || []).forEach(function (rg) {
+      var t = findTrackIndex(rg.track);
+      if (!t) return;
+      var lane = lanes[trackKey(t)];
+      if (!lane) return;
+      if (y < lane.y - 1 || y > lane.y + lane.h) return;
+      var x0 = tickToSec(rg.start_tick) * state.pps;
+      var x1 = tickToSec(rg.end_tick) * state.pps;
+      if (x >= x0 && x <= x1) best = rg;
+    });
+    return best;
+  }
+
+  function saveProjectSettings(silent) {
+    if (!state.doc) return Promise.resolve();
+    return fetch('/api/project', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ id: state.doc.id, settings: {
+        muted: state.muted, solo: state.solo, hidden: state.hidden,
+        regions: state.regions, sections: state.sections,
+        filterProgram: state.filterProgram
+      }})
+    }).then(function (r) { return r.json(); }).then(function (res) {
+      if (!silent) hint(res.ok ? '工程设置已保存（clip/段落/静音）' : '设置保存失败', !res.ok);
+    }).catch(function (e) { if (!silent) hint('设置保存失败：' + e.message, true); });
   }
 
   function drawVelocity() {
@@ -596,7 +772,124 @@
     }
   }
 
-  function drawAll() { if (!state.doc) return; drawRoll(); drawTimeline(); drawVelocity(); }
+
+  // ───────────── 车道：力度 / CC / 弯音 ─────────────
+  function laneIsVelocity() { return state.lane === 'velocity'; }
+  function laneMax() { return state.lane === 'PB' ? 16383 : 127; }
+  function laneLabel() {
+    var m = { '1': 'CC1 调制', '2': 'CC2 呼吸', '7': 'CC7 音量', '10': 'CC10 声像',
+              '11': 'CC11 表情', '64': 'CC64 延音', '71': 'CC71 共鸣',
+              '74': 'CC74 亮度', 'PB': '弯音轮' };
+    return m[state.lane] || state.lane;
+  }
+  function lanePointsOf(track) {
+    var edit = state.ccEdit[track.index];
+    if (edit && edit[state.lane]) return edit[state.lane];
+    var docLane = (track.cc && track.cc[state.lane]) || [];
+    return docLane;
+  }
+  function laneSet(track, pts) {
+    if (!state.ccEdit[track.index]) state.ccEdit[track.index] = {};
+    state.ccEdit[track.index][state.lane] = pts;
+    if (!state.ccDirty[track.index]) state.ccDirty[track.index] = {};
+    state.ccDirty[track.index][state.lane] = true;
+  }
+  function laneY(value, H) {
+    return H - 8 - (value / laneMax()) * (H - 20);
+  }
+  function laneValue(y, H) {
+    return clamp(Math.round((H - 8 - y) / (H - 26) * laneMax()), 0, laneMax());
+  }
+
+  function drawLaneGrid(ctx, W, H) {
+    var g = gridTicks();
+    if (g && state.pps * (tickToSec(g) - tickToSec(0)) > 5) {
+      var t1 = secToTick(W / state.pps + 1);
+      var startTick = Math.floor(secToTick(0) / g) * g;
+      ctx.strokeStyle = '#161d29';
+      for (var tk = startTick; tk <= t1; tk += g) {
+        var x = tickToSec(tk) * state.pps;
+        if (x > W) break;
+        ctx.beginPath(); ctx.moveTo(x + .5, 0); ctx.lineTo(x + .5, H); ctx.stroke();
+      }
+    }
+    var bars = (state.doc && state.doc.bars) || [];
+    ctx.strokeStyle = '#2b3648';
+    for (var i = 0; i < bars.length; i++) {
+      var bx = bars[i][1] * state.pps;
+      if (bx > W) break;
+      ctx.beginPath(); ctx.moveTo(bx + .5, 0); ctx.lineTo(bx + .5, H); ctx.stroke();
+    }
+  }
+
+  function drawCC() {
+    var d = state.doc;
+    if (!d) return;
+    var W = state.viewW, H = state.velH, pps = state.pps;
+    vctx.clearRect(0, 0, W, H);
+    vctx.fillStyle = '#0d121a';
+    vctx.fillRect(0, 0, W, H);
+    drawLaneGrid(vctx, W, H);
+    // 三档参考线
+    var max = laneMax();
+    [0.25, 0.5, 0.75].forEach(function (f) {
+      var y = laneY(max * f, H);
+      vctx.strokeStyle = 'rgba(255,255,255,0.05)';
+      vctx.beginPath(); vctx.moveTo(0, y + .5); vctx.lineTo(W, y + .5); vctx.stroke();
+    });
+    visibleTracks().forEach(function (t) {
+      var pts = lanePointsOf(t);
+      if (!pts.length) return;
+      vctx.strokeStyle = t.color;
+      vctx.globalAlpha = 0.75;
+      vctx.lineWidth = 1.5;
+      vctx.beginPath();
+      var first = true;
+      for (var i = 0; i < pts.length; i++) {
+        var x = tickToSec(pts[i][0]) * pps;
+        var y = laneY(pts[i][1], H);
+        if (first) { vctx.moveTo(x, y); first = false; } else vctx.lineTo(x, y);
+      }
+      vctx.stroke();
+      vctx.globalAlpha = 1;
+      vctx.fillStyle = t.color;
+      for (var j = 0; j < pts.length; j++) {
+        var px = tickToSec(pts[j][0]) * pps, py = laneY(pts[j][1], H);
+        if (px < -6 || px > W + 6) continue;
+        vctx.fillRect(px - 2, py - 2, 4, 4);
+      }
+      vctx.lineWidth = 1;
+    });
+    vctx.fillStyle = '#5a6b85';
+    vctx.font = '9px ui-monospace, monospace';
+    vctx.fillText(laneLabel() + '（' + state.lane + '）', 3, H - 4);
+  }
+
+  function ccNearest(x, y, tol) {
+    var H = state.velH, best = null, bd = tol || 8;
+    visibleTracks().forEach(function (t) {
+      var pts = lanePointsOf(t);
+      for (var i = 0; i < pts.length; i++) {
+        var px = tickToSec(pts[i][0]) * state.pps;
+        var py = laneY(pts[i][1], H);
+        var d = Math.hypot(px - x, py - y);
+        if (d < bd) { bd = d; best = { track: t, index: i }; }
+      }
+    });
+    return best;
+  }
+
+  function commitLane() {
+    drawAll(); markDirty(); updateStats();
+    hint(laneLabel() + '：已改 ' + Object.keys(state.ccDirty).length + ' 条轨（Ctrl+Z 可撤销）');
+  }
+
+  function drawAll() {
+    if (!state.doc) return;
+    if (state.view === 'score') drawScore(); else drawRoll();
+    drawTimeline();
+    if (laneIsVelocity()) drawVelocity(); else drawCC();
+  }
 
   // ───────────── 轨道面板 ─────────────
   function buildTracks() {
@@ -810,10 +1103,14 @@
       meta: allTracks().map(function (t) {
         return { key: trackKey(t), name: t.name, program: t.program,
                  instrument: t.instrument, volume: t.volume, pan: t.pan };
-      })
+      }),
+      cc: JSON.parse(JSON.stringify(state.ccEdit || {})),
+      ccDirty: JSON.parse(JSON.stringify(state.ccDirty || {}))
     };
   }
   function restore(snap) {
+    if (snap.cc) state.ccEdit = snap.cc;
+    if (snap.ccDirty) state.ccDirty = snap.ccDirty;
     snap.notes.forEach(function (s) {
       var t = findTrackByKey(s.key);
       if (t) t.notes = s.arr.map(function (n) { return n.slice(); });
@@ -872,7 +1169,8 @@
 
   // ───────────── 补丁：从内存差异算出「要写什么」 ─────────────
   function collectPatch() {
-    var patch = { updates: [], adds: [], deletes: [], track_edits: [] };
+    var patch = { updates: [], adds: [], deletes: [], track_edits: [],
+                  cc_edits: [], meta_edits: {} };
     if (!state.doc) return patch;
     var cur = {};
     allTracks().forEach(function (t) {
@@ -921,6 +1219,15 @@
     Object.keys(state.origNotes).forEach(function (id) {
       if (!cur[id]) patch.deletes.push(id);
     });
+    Object.keys(state.ccDirty).forEach(function (ti) {
+      var lanes = state.ccEdit[+ti] || {};
+      var t = findTrackIndex(+ti);
+      Object.keys(lanes).forEach(function (c) {
+        var pts = lanes[c].slice().sort(function (a, b) { return a[0] - b[0]; });
+        patch.cc_edits.push({ index: +ti, controller: c,
+                              channel: t ? t.channel : 0, points: pts });
+      });
+    });
     return patch;
   }
 
@@ -961,13 +1268,14 @@
   // ───────────── 卷帘交互 ─────────────
   roll.addEventListener('contextmenu', function (ev) {
     ev.preventDefault();
+    if (state.view === 'score') return;
     var pos = canvasPos(ev);
     var hit = hitTest(pos.x, pos.y);
     if (hit) { pushUndo(); removeNote(hit.track, hit.note); afterChange('已删除 1 个音符'); }
   });
 
   roll.addEventListener('dblclick', function (ev) {
-    if (!state.doc) return;
+    if (!state.doc || state.view === 'score') return;
     var pos = canvasPos(ev);
     if (hitTest(pos.x, pos.y)) return;
     var pp = xyToPos(pos.x, pos.y);
@@ -978,6 +1286,12 @@
 
   roll.addEventListener('pointerdown', function (ev) {
     if (!state.doc || ev.button !== 0) return;
+    if (state.view === 'score') {
+      var r0 = roll.getBoundingClientRect();
+      seek(Math.max(0, Math.min(state.doc.duration, (ev.clientX - r0.left) / state.pps)));
+      drawAll();
+      return;
+    }
     roll.setPointerCapture(ev.pointerId);
     var pos = canvasPos(ev);
     var hit = hitTest(pos.x, pos.y);
@@ -1171,6 +1485,28 @@
     if (!state.doc) return;
     velC.setPointerCapture(ev.pointerId);
     var pos = velPos(ev);
+    if (!laneIsVelocity()) {
+      if (ev.button === 2) return;
+      var hit = ccNearest(pos.x, pos.y);
+      pushUndo();
+      if (hit) {
+        state.ccDrag = { track: hit.track, index: hit.index, value: null };
+      } else {
+        var track = visibleTracks()[0] || allTracks()[0];
+        if (!track) return;
+        var pts = lanePointsOf(track).slice();
+        var tick = Math.max(0, Math.round(snapTick(secToTick(pos.x / state.pps))));
+        var val = laneValue(pos.y, state.velH);
+        pts.push([tick, val]);
+        pts.sort(function (a, b) { return a[0] - b[0]; });
+        laneSet(track, pts);
+        var idx = -1;
+        for (var i = 0; i < pts.length; i++) if (pts[i][0] === tick) idx = i;
+        state.ccDrag = { track: track, index: idx, value: val };
+      }
+      drawAll();
+      return;
+    }
     var hits = nearestNotesAt(pos.x, 14);
     if (!hits.length) { hint('在力度区点音符的柱子', true); return; }
     state.velDrag = { notes: hits, value: yToVel(pos.y), before: snapshot() };
@@ -1178,6 +1514,17 @@
     drawAll();
   });
   velC.addEventListener('pointermove', function (ev) {
+    if (state.ccDrag && !laneIsVelocity()) {
+      var p0 = velPos(ev);
+      var pts0 = lanePointsOf(state.ccDrag.track).slice();
+      if (!pts0[state.ccDrag.index]) return;
+      var v0 = laneValue(p0.y, state.velH);
+      pts0[state.ccDrag.index] = [pts0[state.ccDrag.index][0], v0];
+      laneSet(state.ccDrag.track, pts0);
+      drawAll();
+      hint(laneLabel() + ' = ' + v0);
+      return;
+    }
     if (!state.velDrag) return;
     var pos = velPos(ev);
     state.velDrag.value = yToVel(pos.y);
@@ -1192,6 +1539,12 @@
     hint('力度 → ' + state.velDrag.value);
   });
   velC.addEventListener('pointerup', function (ev) {
+    if (state.ccDrag && !laneIsVelocity()) {
+      try { velC.releasePointerCapture(ev.pointerId); } catch (e) {}
+      state.ccDrag = null;
+      commitLane();
+      return;
+    }
     if (!state.velDrag) return;
     try { velC.releasePointerCapture(ev.pointerId); } catch (e) {}
     var v = state.velDrag;
@@ -1203,6 +1556,19 @@
     drawAll(); updateSel();
     hint('力度 → ' + v.notes.length + ' 个音符（Ctrl+Z 可撤销）。⚠ 点「另存 MIDI」才写文件。');
   });
+  velC.addEventListener('contextmenu', function (ev) {
+    if (laneIsVelocity() || !state.doc) return;
+    ev.preventDefault();
+    var pos = velPos(ev);
+    var hit = ccNearest(pos.x, pos.y, 10);
+    if (!hit) return;
+    pushUndo();
+    var pts = lanePointsOf(hit.track).slice();
+    pts.splice(hit.index, 1);
+    laneSet(hit.track, pts);
+    commitLane();
+  });
+
   velC.addEventListener('wheel', function (ev) {
     if (Math.abs(ev.deltaY) > Math.abs(ev.deltaX)) {
       $('rollScroll').scrollLeft += ev.deltaY;
@@ -1212,11 +1578,174 @@
 
   // ───────────── 时间线点击 = 定位 ─────────────
   tl.addEventListener('pointerdown', function (ev) {
-    if (!state.doc) return;
+    if (!state.doc || ev.button === 2) return;
     var r = tl.getBoundingClientRect();
-    seek(Math.max(0, Math.min(state.doc.duration, (ev.clientX - r.left) / state.pps)));
+    var x = ev.clientX - r.left, y = ev.clientY - r.top;
+    var rg = regionAt(x, y);
+    if (rg) {
+      pushUndo();
+      var t = findTrackIndex(rg.track);
+      var inside = t ? t.notes.filter(function (n) {
+        return n[5] >= rg.start_tick && n[5] < rg.end_tick;
+      }) : [];
+      state.regionDrag = {
+        region: rg, x0: x, startTick: rg.start_tick, endTick: rg.end_tick,
+        notes: inside.map(function (n) { return { n: n, tick: n[5] }; }),
+        moved: false
+      };
+      try { tl.setPointerCapture(ev.pointerId); } catch (e) {}
+      return;
+    }
+    seek(Math.max(0, Math.min(state.doc.duration, x / state.pps)));
     drawAll();
   });
+
+  tl.addEventListener('pointermove', function (ev) {
+    if (!state.regionDrag) return;
+    var r = tl.getBoundingClientRect();
+    var x = ev.clientX - r.left;
+    var delta = Math.round(snapTick(secToTick(x / state.pps))) -
+                Math.round(snapTick(secToTick(state.regionDrag.x0 / state.pps)));
+    if (!delta) return;
+    var d = state.regionDrag;
+    d.moved = true;
+    d.region.start_tick = Math.max(0, d.startTick + delta);
+    d.region.end_tick = Math.max(d.region.start_tick + 1, d.endTick + delta);
+    d.notes.forEach(function (o) {
+      o.n[5] = Math.max(0, o.tick + delta);
+      o.n[0] = tickToSec(o.n[5]);
+    });
+    drawAll();
+    hint('拖动 clip：' + delta + ' tick');
+  });
+
+  tl.addEventListener('pointerup', function (ev) {
+    if (!state.regionDrag) return;
+    var d = state.regionDrag;
+    state.regionDrag = null;
+    try { tl.releasePointerCapture(ev.pointerId); } catch (e) {}
+    if (d.moved) {
+      allTracks().forEach(function (t) {
+        t.notes.sort(function (a, b) { return a[0] - b[0]; });
+      });
+      markDirty();
+      saveProjectSettings(true);
+      hint('clip 已移动（音符随之移动）；点「另存 MIDI」写文件');
+    }
+    drawAll();
+  });
+
+  tl.addEventListener('contextmenu', function (ev) {
+    if (!state.doc) return;
+    var r = tl.getBoundingClientRect();
+    var rg = regionAt(ev.clientX - r.left, ev.clientY - r.top);
+    if (!rg) return;
+    ev.preventDefault();
+    state.regions = state.regions.filter(function (x) { return x.id !== rg.id; });
+    saveProjectSettings(false);
+    drawAll();
+    hint('已删除 clip「' + (rg.name || rg.id) + '」（音符保留）');
+  });
+
+  tl.addEventListener('dblclick', function (ev) {
+    if (!state.doc) return;
+    var r = tl.getBoundingClientRect();
+    var rg = regionAt(ev.clientX - r.left, ev.clientY - r.top);
+    if (!rg) return;
+    var name = window.prompt('Clip 名称', rg.name || '');
+    if (name === null) return;
+    rg.name = name.trim() || rg.name;
+    saveProjectSettings(false);
+    drawAll();
+  });
+
+  // ───────────── Clip / 段落操作 ─────────────
+  function createClipsFromSelection() {
+    if (!state.sel) { hint('先框选一段再建 clip', true); return; }
+    var a = Math.round(secToTick(state.sel.t0));
+    var b = Math.round(secToTick(state.sel.t1));
+    if (b - a < 1) { hint('选区太短', true); return; }
+    var tracks = visibleTracks();
+    if (!tracks.length) { hint('没有可见轨道', true); return; }
+    tracks.forEach(function (t) {
+      var hit = t.notes.some(function (n) { return n[5] >= a && n[5] < b; });
+      if (!hit) return;
+      state.regions.push({ id: 'rg' + (++state.regionSeq), track: t.index,
+                           start_tick: a, end_tick: b,
+                           name: t.name + ' · clip' });
+    });
+    saveProjectSettings(false);
+    drawAll();
+    hint('已建 clip（在时间线上拖动整块，右键删除块）');
+  }
+
+  function clipsAtPlayhead() {
+    var tick = Math.round(secToTick(state.playT));
+    return state.regions.filter(function (rg) {
+      return tick >= rg.start_tick && tick < rg.end_tick;
+    });
+  }
+
+  function deleteClipContent() {
+    var list = clipsAtPlayhead();
+    if (!list.length) { hint('播放头处没有 clip', true); return; }
+    pushUndo();
+    list.forEach(function (rg) {
+      var t = findTrackIndex(rg.track);
+      if (t) {
+        t.notes = t.notes.filter(function (n) {
+          return !(n[5] >= rg.start_tick && n[5] < rg.end_tick);
+        });
+      }
+      state.regions = state.regions.filter(function (x) { return x.id !== rg.id; });
+    });
+    markDirty(); saveProjectSettings(true); drawAll(); updateSel();
+    afterChange('已删除 ' + list.length + ' 个 clip 的内容');
+  }
+
+  function createSectionFromSelection() {
+    var a, b;
+    if (state.sel) {
+      a = Math.round(secToTick(state.sel.t0));
+      b = Math.round(secToTick(state.sel.t1));
+    } else {
+      var tick = Math.round(secToTick(state.playT));
+      var bar = barTicksAt(tick);
+      a = Math.floor(tick / bar) * bar;
+      b = a + bar * 4;
+    }
+    var name = window.prompt('段落名', '段落 ' + ((state.sections || []).length + 1));
+    if (name === null) return;
+    var role = window.prompt('段落角色（可空：intro / verse / chorus / bridge / outro）', '');
+    state.sections.push({ id: 'sec' + Date.now(), name: name.trim() || '段落',
+                          role: (role || '').trim(), start_tick: a, end_tick: b });
+    saveProjectSettings(false);
+    drawAll();
+    hint('已加段落「' + name + '」');
+  }
+
+  function openSections() {
+    var rows = (state.sections || []).map(function (s, i) {
+      return '<tr data-i="' + i + '"><td>' + esc(s.name) + '</td><td>' + esc(s.role || '') +
+        '</td><td>' + s.start_tick + '</td><td>' + s.end_tick + '</td>' +
+        '<td><button data-del="1">删</button></td></tr>';
+    }).join('') || '<tr><td colspan="5">还没有段落。框选一段后点「用选区建段落」。</td></tr>';
+    openDlg('段落（sections）', '<table class="dlgtbl"><thead><tr><th>名称</th><th>角色</th>' +
+      '<th>起 tick</th><th>止 tick</th><th></th></tr></thead><tbody id="secBody">' + rows +
+      '</tbody></table>', [
+        { label: '用选区建段落', cls: 'primary', on: function () { closeDlg(); createSectionFromSelection(); } },
+        { label: '关闭', on: closeDlg },
+      ]);
+    $('secBody').addEventListener('click', function (ev) {
+      var b = ev.target.closest('button[data-del]');
+      if (!b) return;
+      var i = +b.closest('tr').dataset.i;
+      state.sections.splice(i, 1);
+      saveProjectSettings(true);
+      drawAll();
+      openSections();
+    });
+  }
 
   // ───────────── 编辑动作 ─────────────
   function addNoteAt(pitch, startSec, durSec) {
@@ -1476,6 +2005,20 @@
       runOp('snap_to_scale', { root: bits[0], scale: bits[1] || 'major' });
       return;
     }
+    if (what === 'clip-create') { createClipsFromSelection(); return; }
+    if (what === 'clip-del') { deleteClipContent(); return; }
+    if (what === 'clip-rename') {
+      var at = clipsAtPlayhead();
+      if (!at.length) { hint('播放头处没有 clip', true); return; }
+      var nm = window.prompt('Clip 名称', at[0].name || '');
+      if (nm === null) return;
+      at.forEach(function (rg) { rg.name = nm.trim() || rg.name; });
+      saveProjectSettings(false); drawAll();
+      return;
+    }
+    if (what === 'section-create') { createSectionFromSelection(); return; }
+    if (what === 'section-panel') { openSections(); return; }
+    if (what === 'drums') { openDrumGrid(); return; }
     if (what === 'chord') { insertChord(); return; }
     if (what === 'insertbar') {
       var bars = state.doc.bars || [];
@@ -1545,10 +2088,11 @@
     if (!state.doc) return;
     var patch = collectPatch();
     var total = patch.updates.length + patch.adds.length + patch.deletes.length +
-                patch.track_edits.length;
+                patch.track_edits.length + patch.cc_edits.length;
     if (!total) { hint('没有改动', true); return; }
     hint('保存中…（改 ' + patch.updates.length + ' / 增 ' + patch.adds.length +
-         ' / 删 ' + patch.deletes.length + ' / 轨 ' + patch.track_edits.length + '）');
+         ' / 删 ' + patch.deletes.length + ' / 轨 ' + patch.track_edits.length +
+         ' / CC ' + patch.cc_edits.length + '）');
     fetch('/api/patch', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -1563,7 +2107,11 @@
       }
       if (res.error) { hint('保存失败：' + (res.detail || res.error), true); return; }
       var msg = '已另存：' + res.path + '（' + res.bytes + ' 字节，改 ' + res.updated +
-                ' 增 ' + res.added + ' 删 ' + res.deleted + '）⛔ 原文件未动';
+                ' 增 ' + res.added + ' 删 ' + res.deleted +
+                (res.track_edits ? ' / 轨道 ' + res.track_edits : '') +
+                (res.cc_tracks ? ' / CC 轨 ' + res.cc_tracks : '') +
+                (res.meta_events ? ' / meta ' + res.meta_events : '') +
+                '）⛔ 原文件未动';
       hint(msg);
       return loadPieces(res.piece_id)
         .then(function () { return selectPiece(res.piece_id); })
@@ -1574,6 +2122,14 @@
   // ───────────── 播放（含音频偏移） ─────────────
   function seek(t) {
     state.playT = clamp(t, 0, state.doc ? state.doc.duration : 0);
+    state.metroIdx = 0;
+    if (state.rtPlaying) {
+      var list = state.rtNotes || [];
+      state.rtIndex = 0;
+      while (state.rtIndex < list.length && list[state.rtIndex].start < state.playT - 0.05) {
+        state.rtIndex++;
+      }
+    }
     if (audio.src) {
       var at = state.playT + (state.audioIsPreview ? 0 : state.offset);
       try { audio.currentTime = Math.max(0, at); } catch (e) {}
@@ -1584,6 +2140,20 @@
 
   function tick() {
     if (!state.doc) return;
+    if (state.rtPlaying) {
+      var rtNow = performance.now();
+      var rdt = Math.min(0.12, (rtNow - (state._rtLast || rtNow)) / 1000);
+      state._rtLast = rtNow;
+      state.playT += rdt;
+      if (state.loopOn && state.loop && state.playT >= state.loop.b) {
+        state.playT = state.loop.a;
+        state.rtIndex = 0;
+      }
+      if (state.playT > state.doc.duration) { stopAt(0); return; }
+      rtSchedule(); drawAll(); followPlayhead();
+      state._rafId = requestAnimationFrame(tick);
+      return;
+    }
     if (state.loopOn && state.loop && !audio.paused && audio.src) {
       var cur = audio.currentTime - (state.audioIsPreview ? 0 : state.offset);
       if (cur >= state.loop.b || cur < state.loop.a - 0.4) {
@@ -1596,6 +2166,7 @@
       state.playT += 0.016;
       if (state.playT > state.doc.duration) { stopAt(0); return; }
     }
+    if (state.metroOn) metroSchedule();
     if (state.loopOn && state.loop) {
       if (state.playT >= state.loop.b) {
         if (audio.src && !audio.paused) {
@@ -1620,6 +2191,19 @@
 
   function play() {
     if (!state.doc) return;
+    if (state.realtime) {
+      if (state.rtPlaying) {
+        stopRealtime();
+        $('btnPlay').textContent = '▶ 播放';
+        if (state._rafId) { cancelAnimationFrame(state._rafId); state._rafId = null; }
+        drawAll();
+        return;
+      }
+      if (state._rafId) { cancelAnimationFrame(state._rafId); state._rafId = null; }
+      startRealtime();
+      state._rafId = requestAnimationFrame(tick);
+      return;
+    }
     if (state._rafId) { cancelAnimationFrame(state._rafId); state._rafId = null; }
     if (audio.src) {
       if (audio.paused) {
@@ -1645,6 +2229,7 @@
   }
 
   function stopAt(t) {
+    stopRealtime();
     state.playT = t || 0;
     if (audio.src) { audio.pause(); try { audio.currentTime = 0; } catch (e) {} }
     $('btnPlay').textContent = '▶ 播放';
@@ -1670,16 +2255,20 @@
   }
 
   // ───────────── 试听（按静音/独奏从 MIDI 合成） ─────────────
-  function quickPreview() {
+  function quickPreview(extra) {
     if (!state.doc) return;
-    var muted = [];
-    allTracks().forEach(function (t) {
-      if (!isAudible(t)) muted.push(t.index);
-    });
-    var solo = state.solo !== null ? [findTrackByKey(state.solo).index] : null;
     var url = '/api/preview?id=' + encodeURIComponent(state.doc.id) + '&v=' + Date.now();
-    if (muted.length) url += '&mute=' + muted.join(',');
-    if (solo) url += '&solo=' + solo.join(',');
+    if (extra) {
+      url += extra;
+    } else {
+      var muted = [];
+      allTracks().forEach(function (t) {
+        if (!isAudible(t)) muted.push(t.index);
+      });
+      var solo = state.solo !== null ? [findTrackByKey(state.solo).index] : null;
+      if (muted.length) url += '&mute=' + muted.join(',');
+      if (solo) url += '&solo=' + solo.join(',');
+    }
     hint('合成中（几秒）…');
     $('btnQuick').disabled = true;
     fetch(url).then(function (r) { return r.json(); }).then(function (res) {
@@ -1700,6 +2289,708 @@
       $('btnQuick').disabled = false;
       hint('合成失败：' + e.message, true);
     });
+  }
+
+
+  // ───────────── 节拍器（走 tempo map） ─────────────
+  function rebuildBeats() {
+    var d = state.doc;
+    if (!d) return;
+    var tpb = state.tpb || 480;
+    var maxTick = secToTick(d.duration || 0);
+    var beats = [];
+    for (var k = 0; k * tpb <= maxTick + 1; k++) beats.push(tickToSec(k * tpb));
+    state.beatSecs = beats;
+    var bits = {};
+    (d.bars || []).forEach(function (b) { bits[Math.round(b[1] * 1000)] = 1; });
+    state.barBits = bits;
+  }
+  function metroClick(at, accent) {
+    if (!_actx) return;
+    var o = _actx.createOscillator(), g = _actx.createGain();
+    o.type = 'square';
+    o.frequency.value = accent ? 1568 : 1046;
+    g.gain.setValueAtTime(0.0001, at);
+    g.gain.linearRampToValueAtTime(accent ? 0.16 : 0.09, at + 0.002);
+    g.gain.exponentialRampToValueAtTime(0.0001, at + 0.055);
+    o.connect(g); g.connect(_actx.destination);
+    o.start(at); o.stop(at + 0.07);
+  }
+  function metroSchedule() {
+    if (!state.metroOn || !_actx || !state.doc) { state.metroIdx = 0; return; }
+    var beats = state.beatSecs || [];
+    if (!beats.length) return;
+    while (state.metroIdx < beats.length && beats[state.metroIdx] < state.playT - 0.3) state.metroIdx++;
+    var horizon = state.playT + 0.25;
+    while (state.metroIdx < beats.length && beats[state.metroIdx] <= horizon) {
+      var b = beats[state.metroIdx];
+      if (b >= state.playT - 0.05) {
+        metroClick(_actx.currentTime + Math.max(0, b - state.playT),
+                   !!state.barBits[Math.round(b * 1000)]);
+      }
+      state.metroIdx++;
+    }
+  }
+
+  // ───────────── MIDI 输入 + 录音 ─────────────
+  function isPlaying() { return /暂停/.test($('btnPlay').textContent); }
+  function midiNoteOn(pitch, vel) {
+    if ($('monChk').checked) audition(pitch, vel);
+    if (!state.rec) return;
+    var track = state.rec.track;
+    var grid = Math.max(1, currentGridTicks());
+    var st = Math.max(0, Math.round(snapTick(secToTick(state.playT))));
+    var n = [tickToSec(st), Math.max(0.005, tickToSec(st + grid) - tickToSec(st)),
+             clamp(Math.round(pitch), 0, 127), clamp(Math.round(vel), 1, 127),
+             'new:' + (++state.newSeq), st, grid];
+    track.notes.push(n);
+    track.notes.sort(function (a, b) { return a[0] - b[0]; });
+    state.rec.open[pitch] = { note: n, tick: st };
+    drawAll();
+  }
+  function midiNoteOff(pitch) {
+    if (!state.rec) return;
+    var o = state.rec.open[pitch];
+    if (!o) return;
+    delete state.rec.open[pitch];
+    var endTick = Math.max(o.tick + 1, Math.round(snapTick(secToTick(state.playT))));
+    o.note[6] = endTick - o.tick;
+    o.note[1] = Math.max(0.005, tickToSec(endTick) - tickToSec(o.tick));
+    drawAll();
+  }
+  function onMidiMessage(e) {
+    var data = e.data || [];
+    var type = data[0] & 0xf0;
+    var d1 = data[1] || 0, d2 = data[2] || 0;
+    if (type === 0x90 && d2 > 0) midiNoteOn(d1, d2);
+    else if (type === 0x80 || (type === 0x90 && d2 === 0)) midiNoteOff(d1);
+    else if (type === 0xb0 && !laneIsVelocity()) {
+      // 外部控制器的 CC 直接写进当前车道
+      var tr = visibleTracks()[0];
+      if (!tr || String(d1) !== String(state.lane)) return;
+      var pts = lanePointsOf(tr).slice();
+      var tick = Math.max(0, Math.round(snapTick(secToTick(state.playT))));
+      pts.push([tick, clamp(d2, 0, laneMax())]);
+      pts.sort(function (a, b) { return a[0] - b[0]; });
+      laneSet(tr, pts);
+      drawAll(); markDirty();
+    }
+  }
+  function attachMidiInput(input) {
+    if (!input) return;
+    state.midi.active = input.id;
+    input.onmidimessage = onMidiMessage;
+    hint('MIDI 输入：' + input.name);
+  }
+  function fillMidiSelect() {
+    var sel = $('midiIn'), list = [];
+    if (state.midi.access) state.midi.access.inputs.forEach(function (i) { list.push(i); });
+    sel.innerHTML = '';
+    if (!list.length) { sel.hidden = true; return; }
+    sel.hidden = false;
+    list.forEach(function (i) {
+      var o = document.createElement('option');
+      o.value = i.id; o.textContent = i.name || i.id;
+      sel.appendChild(o);
+    });
+    if (state.midi.active) sel.value = state.midi.active;
+  }
+  function connectMidi() {
+    if (!navigator.requestMIDIAccess) {
+      hint('这个浏览器不支持 Web MIDI（用 Chrome/Edge 试试）', true);
+      return;
+    }
+    hint('请求 MIDI 权限…');
+    navigator.requestMIDIAccess({ sysex: false }).then(function (access) {
+      state.midi.access = access;
+      fillMidiSelect();
+      var first = null;
+      access.inputs.forEach(function (i) { if (!first) first = i; });
+      attachMidiInput(first);
+      $('btnMidi').classList.add('on');
+      access.onstatechange = function () { fillMidiSelect(); };
+      if (!first) hint('已连接 MIDI，但没有检测到输入设备（插上键盘再试）', true);
+    }).catch(function (e) {
+      hint('MIDI 连接失败：' + e.message, true);
+    });
+  }
+  function toggleRecord() {
+    if (state.rec) { stopRecord(); return; }
+    if (!state.doc) return;
+    var track = visibleTracks()[0] || allTracks()[0];
+    if (!track) { hint('没有可写轨道', true); return; }
+    if (!state.midi.access) connectMidi();
+    state.rec = { track: track, open: {}, startedAt: state.playT };
+    if (!isPlaying()) play();
+    state.metroIdx = 0;
+    $('btnRec').classList.add('on');
+    $('btnRec').textContent = '⏹ 停止录音';
+    hint('录音中 →「' + (track.name || ('轨道 ' + (track.index + 1))) +
+         '」；弹 MIDI 键盘，再点一次停止');
+  }
+  function stopRecord() {
+    if (!state.rec) return;
+    var rec = state.rec;
+    state.rec = null;
+    Object.keys(rec.open).forEach(function (p) { midiNoteOff(+p); });
+    $('btnRec').classList.remove('on');
+    $('btnRec').textContent = '⏺ 录音';
+    markDirty();
+    afterChange('录音结束：' + rec.track.notes.filter(function (n) {
+      return String(n[4]).indexOf('new:') === 0;
+    }).length + ' 个新音符');
+  }
+
+
+  // ───────────── 对话框 ─────────────
+  function openDlg(title, html, actions) {
+    $('dlgTitle').textContent = title;
+    $('dlgBody').innerHTML = html;
+    var box = $('dlgActions');
+    box.innerHTML = '';
+    (actions || []).forEach(function (a) {
+      var b = document.createElement('button');
+      b.textContent = a.label;
+      if (a.cls) b.className = a.cls;
+      b.onclick = a.on;
+      box.appendChild(b);
+    });
+    $('dlg').hidden = false;
+  }
+  function closeDlg() { $('dlg').hidden = true; }
+
+  function mixQuery() {
+    var gains = [], mute = [];
+    allTracks().forEach(function (t) {
+      gains.push(t.index + ':' + Math.round(t.volume) + ':' + Math.round(t.pan));
+      if (state.muted[trackKey(t)]) mute.push(t.index);
+    });
+    var q = '&gains=' + encodeURIComponent(gains.join(','));
+    if (mute.length) q += '&mute=' + mute.join(',');
+    if (state.solo !== null) {
+      var st = findTrackByKey(state.solo);
+      if (st) q += '&solo=' + st.index;
+    }
+    return q;
+  }
+
+  function openMixer() {
+    var rows = allTracks().map(function (t) {
+      var k = trackKey(t);
+      return '<tr data-k="' + k + '">' +
+        '<td><span class="sw" style="background:' + t.color + '"></span>' +
+        esc(t.name || ('轨道 ' + (t.index + 1))) + '</td>' +
+        '<td class="nm">' + esc(t.is_drum ? 'Drums' : t.instrument) + '</td>' +
+        '<td><input type="range" min="0" max="127" value="' + t.volume +
+        '" data-f="volume"></td><td class="vv">' + t.volume + '</td>' +
+        '<td><input type="range" min="0" max="127" value="' + t.pan +
+        '" data-f="pan"></td><td class="pv">' + t.pan + '</td>' +
+        '<td><input type="checkbox" data-f="mute"' +
+        (state.muted[k] ? ' checked' : '') + '></td>' +
+        '<td><input type="radio" name="soloTK" data-f="solo"' +
+        (state.solo === k ? ' checked' : '') + '></td></tr>';
+    }).join('');
+    openDlg('混音台 · 音量/声像/静音/独奏',
+      '<p class="helptip">音量与声像写回 MIDI 的 CC7/CC10；静音/独奏只影响显示、导出与试听混音。</p>' +
+      '<table class="dlgtbl"><thead><tr><th>轨道</th><th>音色</th><th>音量</th><th></th>' +
+      '<th>声像</th><th></th><th>静音</th><th>独奏</th></tr></thead><tbody id="mixBody">' +
+      rows + '</tbody></table>',
+      [
+        { label: '按当前混音试听', cls: 'primary', on: function () { closeDlg(); quickPreview(mixQuery()); } },
+        { label: '保存混音设置', on: saveMixSettings },
+        { label: '导出混缩 WAV', on: function () { closeDlg(); exportMixdown(); } },
+        { label: '分轨导出…', on: function () { closeDlg(); openStems(); } },
+        { label: '取消独奏', on: function () { state.solo = null; buildTracks(); drawAll(); openMixer(); } },
+      ]);
+    $('mixBody').addEventListener('input', function (ev) {
+      var tr = ev.target.closest('tr');
+      if (!tr) return;
+      var t = findTrackByKey(tr.dataset.k);
+      if (!t) return;
+      var f = ev.target.dataset.f;
+      if (f === 'volume' || f === 'pan') {
+        t[f] = +ev.target.value;
+        tr.querySelector(f === 'volume' ? '.vv' : '.pv').textContent = ev.target.value;
+        markDirty();
+      }
+    });
+    $('mixBody').addEventListener('change', function (ev) {
+      var tr = ev.target.closest('tr');
+      if (!tr) return;
+      var k = tr.dataset.k, f = ev.target.dataset.f;
+      if (f === 'mute') { state.muted[k] = ev.target.checked; buildTracks(); drawAll(); }
+      if (f === 'solo') {
+        state.solo = ev.target.checked ? k : null;
+        buildTracks(); drawAll();
+      }
+    });
+  }
+
+  function exportMixdown() {
+    if (!state.doc) return;
+    hint('按当前混音渲染混缩 WAV…（每轨要渲一遍，可能要几十秒）');
+    window.location = '/api/mixdown?id=' + encodeURIComponent(state.doc.id) + mixQuery();
+  }
+
+  function saveMixSettings() {
+    var settings = { muted: state.muted, solo: state.solo, hidden: state.hidden,
+                     filterProgram: state.filterProgram };
+    fetch('/api/project', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ id: state.doc.id, settings: settings })
+    }).then(function (r) { return r.json(); }).then(function (res) {
+      hint(res.ok ? '混音设置已存进工程文件' : '保存失败', !res.ok);
+    }).catch(function (e) { hint('保存失败：' + e.message, true); });
+  }
+
+  function esc(s) {
+    return String(s == null ? '' : s).replace(/[&<>"]/g, function (c) {
+      return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c];
+    });
+  }
+
+  // ───────────── 时间 / 调性 ─────────────
+  var _metaDraft = null;
+  function openMeta() {
+    var d = state.doc;
+    if (!d) return;
+    _metaDraft = {
+      tempo: (d.tempo_map || []).map(function (p) { return { tick: p[0], bpm: p[1] }; }),
+      time_signatures: (d.time_signatures || []).map(function (s) {
+        return { tick: s[3] || Math.round(secToTick(s[0])), num: s[1], den: s[2] };
+      }),
+      markers: (d.markers || []).map(function (m) {
+        return { tick: Math.round(secToTick(m[0])), text: m[1] };
+      }),
+    };
+    renderMeta();
+  }
+  function renderMeta() {
+    if (!_metaDraft) return;
+    var m = _metaDraft;
+    function row(kind, i, cells) {
+      return '<tr data-kind="' + kind + '" data-i="' + i + '">' + cells +
+        '<td><button data-del="1">删</button></td></tr>';
+    }
+    var LIMIT = 300;
+    var tempoRows = m.tempo.slice(0, LIMIT).map(function (e, i) {
+      return row('tempo', i, '<td><input type="number" data-f="tick" value="' + e.tick + '"></td>' +
+        '<td><input type="number" step="0.1" data-f="bpm" value="' + e.bpm + '"></td>');
+    }).join('');
+    if (m.tempo.length > LIMIT) {
+      tempoRows += '<tr><td colspan="3">… 共 ' + m.tempo.length +
+        ' 条 tempo，只显示前 ' + LIMIT + ' 条；应用时会写回全部</td></tr>';
+    }
+    var tempo = tempoRows || '<tr><td colspan="3">（没有 tempo 事件，默认 120）</td></tr>';
+    var sigs = m.time_signatures.map(function (e, i) {
+      return row('sig', i, '<td><input type="number" data-f="tick" value="' + e.tick + '"></td>' +
+        '<td><input type="number" min="1" max="32" data-f="num" value="' + e.num + '"></td>' +
+        '<td><input type="number" min="1" max="32" data-f="den" value="' + e.den + '"></td>');
+    }).join('') || '<tr><td colspan="4">（没有拍号事件，默认 4/4）</td></tr>';
+    var marks = m.markers.map(function (e, i) {
+      return row('marker', i, '<td><input type="number" data-f="tick" value="' + e.tick + '"></td>' +
+        '<td><input type="text" data-f="text" value="' + esc(e.text) + '"></td>');
+    }).join('') || '<tr><td colspan="3">（没有标记）</td></tr>';
+    openDlg('时间与调性',
+      '<h3 style="margin:12px 0 4px;font-size:12px;color:var(--sub)">Tempo（tick / BPM）</h3>' +
+      '<table class="dlgtbl"><thead><tr><th>tick</th><th>BPM</th><th></th></tr></thead><tbody id="mTempo">' + tempo + '</tbody></table>' +
+      '<div class="dlgrow"><button id="addTempo">在播放头加 tempo</button></div>' +
+      '<h3 style="margin:12px 0 4px;font-size:12px;color:var(--sub)">拍号（tick / 分子 / 分母）</h3>' +
+      '<table class="dlgtbl"><thead><tr><th>tick</th><th>分子</th><th>分母</th><th></th></tr></thead><tbody id="mSig">' + sigs + '</tbody></table>' +
+      '<div class="dlgrow"><button id="addSig">在播放头加拍号</button></div>' +
+      '<h3 style="margin:12px 0 4px;font-size:12px;color:var(--sub)">标记（tick / 文字）</h3>' +
+      '<table class="dlgtbl"><thead><tr><th>tick</th><th>文字</th><th></th></tr></thead><tbody id="mMark">' + marks + '</tbody></table>' +
+      '<div class="dlgrow"><button id="addMark">在播放头加标记</button></div>',
+      [
+        { label: '应用并另存', cls: 'primary', on: applyMeta },
+        { label: '取消', on: closeDlg },
+      ]);
+    $('dlgBody').addEventListener('input', onMetaInput);
+    $('dlgBody').addEventListener('click', onMetaClick);
+  }
+  function onMetaInput(ev) {
+    var tr = ev.target.closest('tr');
+    if (!tr || !tr.dataset.kind) return;
+    var kind = tr.dataset.kind, i = +tr.dataset.i, f = ev.target.dataset.f;
+    var list = kind === 'tempo' ? _metaDraft.tempo
+      : kind === 'sig' ? _metaDraft.time_signatures : _metaDraft.markers;
+    if (!list[i]) return;
+    list[i][f] = (f === 'text') ? ev.target.value
+      : (f === 'bpm' ? +ev.target.value : parseInt(ev.target.value, 10) || 0);
+  }
+  function onMetaClick(ev) {
+    var b = ev.target.closest('button');
+    if (!b) return;
+    var at = Math.max(0, Math.round(snapTick(secToTick(state.playT))));
+    if (b.id === 'addTempo') { _metaDraft.tempo.push({ tick: at, bpm: 120 }); renderMeta(); return; }
+    if (b.id === 'addSig') { _metaDraft.time_signatures.push({ tick: at, num: 4, den: 4 }); renderMeta(); return; }
+    if (b.id === 'addMark') { _metaDraft.markers.push({ tick: at, text: 'mark' }); renderMeta(); return; }
+    if (!b.dataset.del) return;
+    var tr = ev.target.closest('tr');
+    var kind = tr.dataset.kind, i = +tr.dataset.i;
+    var list = kind === 'tempo' ? _metaDraft.tempo
+      : kind === 'sig' ? _metaDraft.time_signatures : _metaDraft.markers;
+    list.splice(i, 1);
+    renderMeta();
+  }
+  function applyMeta() {
+    var m = _metaDraft;
+    // 一并保存当前所有未保存改动：音符 / CC / 轨道设置 / meta
+    var patch = collectPatch();
+    patch.meta_edits = {
+      tempo: m.tempo.map(function (e) { return { tick: e.tick, bpm: e.bpm }; }),
+      time_signatures: m.time_signatures.map(function (e) {
+        return { tick: e.tick, numerator: e.num, denominator: e.den };
+      }),
+      markers: m.markers.map(function (e) { return { tick: e.tick, text: e.text }; }),
+    };
+    closeDlg();
+    hint('写入 tempo/拍号/标记 …');
+    fetch('/api/patch', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ piece: state.doc.id, patch: patch })
+    }).then(function (r) { return r.json(); }).then(function (res) {
+      if (res.error) { hint('写入失败：' + (res.detail || res.error), true); return; }
+      var msg = '已写入 ' + res.meta_events + ' 个 meta 事件（连同 ' +
+                (res.updated + res.added + res.deleted) + ' 处音符改动 / ' +
+                res.cc_tracks + ' 条 CC 轨）并另存：' + res.path;
+      return loadPieces(res.piece_id)
+        .then(function () { return selectPiece(res.piece_id); })
+        .then(function () { hint(msg + ' ⛔ 原文件未动'); });
+    }).catch(function (e) { hint('写入失败：' + e.message, true); });
+  }
+
+  // ───────────── 分轨导出 ─────────────
+  function openStems() {
+    openDlg('分轨导出', '<p class="helptip">按当前静音/独奏/音量，把每轨各渲一遍 WAV，再混一版。</p>' +
+      '<div id="stemList" class="dlglist">渲染中…（每轨要几秒）</div>', []);
+    var url = '/api/stems?id=' + encodeURIComponent(state.doc.id) + mixQuery();
+    fetch(url).then(function (r) { return r.json(); }).then(function (res) {
+      if (!res.ok) {
+        $('stemList').textContent = '失败：' + (res.detail || res.error);
+        return;
+      }
+      var html = '';
+      if (res.mix_url) {
+        html += '<div class="stemrow"><b>混缩</b><audio controls src="' + res.mix_url +
+          '"></audio><a href="' + res.mix_url + '" download>下载</a></div>';
+      }
+      res.stems.forEach(function (s) {
+        html += '<div class="stemrow"><span>' + esc(s.name) + '</span>' +
+          '<audio controls src="' + s.url + '"></audio>' +
+          '<a href="' + s.url + '" download>下载</a></div>';
+      });
+      $('stemList').innerHTML = html;
+    }).catch(function (e) { $('stemList').textContent = '失败：' + e.message; });
+  }
+
+  // ───────────── 版本历史 ─────────────
+  function openVersions() {
+    openDlg('版本历史', '<div id="verList" class="dlglist">读取中…</div>', []);
+    fetch('/api/history?id=' + encodeURIComponent(state.doc.id))
+      .then(function (r) { return r.json(); }).then(function (res) {
+        if (!res.versions || !res.versions.length) {
+          $('verList').textContent = '这份曲子还没有另存版本。';
+          return;
+        }
+        $('verList').innerHTML = res.versions.slice().reverse().map(function (v) {
+          var dt = new Date(v.at * 1000);
+          var c = v.counts || {};
+          return '<div><span class="t">' + dt.toLocaleString() + ' · 改' + (c.updated || 0) +
+            ' 增' + (c.added || 0) + ' 删' + (c.deleted || 0) +
+            (c.cc_tracks ? ' cc' + c.cc_tracks : '') +
+            (c.meta_events ? ' meta' + c.meta_events : '') + '</span>' +
+            '<button data-open="' + esc(v.piece_id) + '">打开</button></div>';
+        }).join('');
+        $('verList').addEventListener('click', function (ev) {
+          var b = ev.target.closest('button[data-open]');
+          if (!b) return;
+          closeDlg();
+          selectPiece(b.dataset.open).then(function () {
+            hint('已打开版本 ' + b.dataset.open);
+          });
+        });
+      }).catch(function (e) { $('verList').textContent = '失败：' + e.message; });
+  }
+
+
+  // ───────────── 鼓格编辑器 ─────────────
+  function openDrumGrid() {
+    var d = state.doc;
+    if (!d) return;
+    var track = null;
+    visibleTracks().forEach(function (t) { if (!track && t.is_drum) track = t; });
+    if (!track) allTracks().forEach(function (t) { if (!track && t.is_drum) track = t; });
+    if (!track) { hint('这份 MIDI 里没有鼓轨（channel 9）', true); return; }
+    var stepTicks = Math.max(1, Math.round((state.tpb || 480) / 4));
+    var startTick, endTick;
+    if (state.loopOn && state.loop) {
+      startTick = Math.round(secToTick(state.loop.a));
+      endTick = Math.round(secToTick(state.loop.b));
+    } else {
+      var tick = Math.round(secToTick(state.playT));
+      var bar = barTicksAt(tick);
+      startTick = Math.floor(tick / bar) * bar;
+      endTick = startTick + bar * 2;
+    }
+    var steps = Math.max(1, Math.min(64, Math.round((endTick - startTick) / stepTicks)));
+    var pitches = {};
+    track.notes.forEach(function (n) {
+      if (n[5] >= startTick && n[5] < endTick) pitches[n[2]] = 1;
+    });
+    [36, 38, 42, 46, 49, 51, 39, 45].forEach(function (p) { pitches[p] = 1; });
+    var rows = Object.keys(pitches).map(Number).sort(function (a, b) { return b - a; });
+    var names = window.DRUM_NAMES || {};
+    function stepKey(i) { return startTick + i * stepTicks; }
+
+    function render() {
+      var head = '<tr><th></th>';
+      for (var i = 0; i < steps; i++) {
+        head += '<th class="' + ((i % 4 === 0) ? 'beat' : '') + '">' +
+          (i % 4 === 0 ? (i / 4 + 1) : '·') + '</th>';
+      }
+      head += '</tr>';
+      var body = rows.map(function (p) {
+        var cells = '<tr data-p="' + p + '"><td class="nm">' +
+          esc(names[p] || ('Drum ' + p)) + '</td>';
+        for (var i = 0; i < steps; i++) {
+          var tk = stepKey(i);
+          var on = track.notes.some(function (n) {
+            return n[2] === p && n[5] >= tk && n[5] < tk + stepTicks;
+          });
+          cells += '<td><button class="step' + (on ? ' on' : '') +
+            '" data-p="' + p + '" data-t="' + tk + '"></button></td>';
+        }
+        return cells + '</tr>';
+      }).join('');
+      openDlg('鼓格 · ' + (track.name || 'Drums') + '（16 分音符，2 小节/循环区）',
+        '<div style="overflow:auto"><table class="drumtbl"><thead>' + head +
+        '</thead><tbody id="drumBody">' + body + '</tbody></table></div>' +
+        '<p class="helptip">点格子开/关；左起第 1 格是 tick ' + startTick +
+        '。改完点「关闭」再「另存 MIDI」。</p>',
+        [{ label: '清空本区', on: clearRange }, { label: '关闭', cls: 'primary', on: closeDlg }]);
+      $('drumBody').addEventListener('click', function (ev) {
+        var b = ev.target.closest('button.step');
+        if (!b) return;
+        var p = +b.dataset.p, tk = +b.dataset.t;
+        pushUndo();
+        var idx = -1;
+        track.notes.forEach(function (n, i) {
+          if (n[2] === p && n[5] >= tk && n[5] < tk + stepTicks) idx = i;
+        });
+        if (idx >= 0) {
+          track.notes.splice(idx, 1);
+        } else {
+          track.notes.push([tickToSec(tk),
+                            Math.max(0.005, tickToSec(tk + stepTicks) - tickToSec(tk)),
+                            p, 100, 'new:' + (++state.newSeq), tk, stepTicks]);
+        }
+        markDirty(); drawAll();
+        render();
+      });
+    }
+
+    function clearRange() {
+      pushUndo();
+      track.notes = track.notes.filter(function (n) {
+        return !(n[5] >= startTick && n[5] < endTick);
+      });
+      markDirty(); drawAll();
+      render();
+    }
+
+    render();
+  }
+
+  // ───────────── 简易实时试听（WebAudio，不依赖音源） ─────────────
+  function rtNote(n, at) {
+    if (!_actx) return;
+    var o = _actx.createOscillator(), g = _actx.createGain();
+    o.type = 'triangle';
+    o.frequency.value = 440 * Math.pow(2, (n.pitch - 69) / 12);
+    var peak = Math.min(0.13, 0.015 + (n.vel / 127) * 0.12);
+    var dur = Math.max(0.05, Math.min(2.2, n.dur));
+    g.gain.setValueAtTime(0.0001, at);
+    g.gain.linearRampToValueAtTime(peak, at + 0.008);
+    g.gain.exponentialRampToValueAtTime(0.0001, at + dur);
+    o.connect(g); g.connect(_actx.destination);
+    o.start(at); o.stop(at + dur + 0.05);
+    state.rtOsc.push(o);
+    if (state.rtOsc.length > 300) state.rtOsc.splice(0, 150);
+  }
+  function rtSchedule() {
+    if (!_actx) return;
+    var list = state.rtNotes || [];
+    var horizon = state.playT + 0.12;
+    while (state.rtIndex < list.length && list[state.rtIndex].start <= horizon) {
+      var n = list[state.rtIndex++];
+      if (n.start < state.playT - 0.08) continue;
+      rtNote(n, _actx.currentTime + Math.max(0, n.start - state.playT));
+    }
+  }
+  function startRealtime() {
+    if (!state.doc) return;
+    try {
+      _actx = _actx || new (window.AudioContext || window.webkitAudioContext)();
+      if (_actx.state === 'suspended') _actx.resume();
+    } catch (e) { hint('这台机器没有 WebAudio', true); return; }
+    var list = [];
+    allTracks().forEach(function (t) {
+      if (!isAudible(t)) return;
+      t.notes.forEach(function (n) {
+        list.push({ start: n[0], pitch: n[2], vel: n[3], dur: n[1] });
+      });
+    });
+    list.sort(function (a, b) { return a.start - b.start; });
+    state.rtNotes = list;
+    state.rtIndex = 0;
+    state.rtOsc = [];
+    state.rtPlaying = true;
+    state._rtLast = performance.now();
+    audio.pause();
+    $('btnPlay').textContent = '⏸ 暂停';
+    hint('实时试听（简易三角波音源，不是成品音色）');
+  }
+  function stopRealtime() {
+    state.rtPlaying = false;
+    (state.rtOsc || []).forEach(function (o) { try { o.stop(); } catch (e) {} });
+    state.rtOsc = [];
+    state.rtNotes = [];
+    state.rtIndex = 0;
+  }
+
+
+  // ───────────── 乐谱视图 ─────────────
+  function fetchNotation() {
+    if (!state.doc) return;
+    var tr = visibleTracks()[0];
+    var body = { piece: state.doc.id };
+    if (tr) body.track = tr.index;
+    fetch('/api/notation', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body)
+    }).then(function (r) { return r.json(); }).then(function (res) {
+      state.notation = res;
+      drawKeys();
+      drawAll();
+      if (res.ok) {
+        var st = res.staves || [];
+        var bars = st.length ? st[0].measures.length : 0;
+        hint('乐谱：' + st.length + ' 个谱表 · ' + bars + ' 小节 · ' + res.note_count + ' 音符');
+      }
+    }).catch(function (e) { hint('乐谱载入失败：' + e.message, true); });
+  }
+
+  function drawScore() {
+    var d = state.doc;
+    if (!d) return;
+    var W = state.viewW, H = state.viewH;
+    rctx.clearRect(0, 0, W, H);
+    rctx.fillStyle = '#0a0f18';
+    rctx.fillRect(0, 0, W, H);
+    var lay = state.notation;
+    if (!lay || !lay.ok) {
+      rctx.fillStyle = '#5a6b85';
+      rctx.font = '12px ui-monospace, monospace';
+      rctx.fillText(lay ? '乐谱不可用：' + (lay.detail || '') : '载入乐谱…', 20, 30);
+      return;
+    }
+    var staves = lay.staves || [];
+    if (!staves.length) { return; }
+    var gap = Math.max(4, Math.min(10, H / 78));
+    var lineGap = gap * 2;
+    var bases = staves.length === 2
+      ? [Math.round(H * 0.30) + 4 * lineGap, Math.round(H * 0.72) + 4 * lineGap]
+      : [Math.round(H * 0.45) + 4 * lineGap];
+
+    staves.forEach(function (staff, si) {
+      var baseY = bases[si] || bases[0];
+      // 五线
+      rctx.strokeStyle = '#4a5a72';
+      rctx.lineWidth = 1;
+      for (var i = 0; i < 5; i++) {
+        var y = baseY - i * lineGap;
+        rctx.beginPath(); rctx.moveTo(0, y + .5); rctx.lineTo(W, y + .5); rctx.stroke();
+      }
+      rctx.fillStyle = '#7d8ca6';
+      rctx.font = Math.round(gap * 2) + 'px ui-monospace, monospace';
+      rctx.fillText(staff.clef === 'treble' ? 'G 高音' : 'F 低音', 4, baseY - 4 * gap);
+
+      // 小节线 + 小节号（只在上谱画号）
+      rctx.strokeStyle = '#2b3648';
+      staff.measures.forEach(function (m, idx) {
+        var x = tickToSec(m.start_tick) * state.pps;
+        if (x > W) return;
+        rctx.beginPath(); rctx.moveTo(x + .5, baseY - 4 * lineGap);
+        rctx.lineTo(x + .5, baseY); rctx.stroke();
+        if (si === 0 && idx % 2 === 0) {
+          rctx.fillStyle = '#40506a';
+          rctx.fillText(String(idx + 1), x + 3, baseY - 4 * lineGap - 4);
+        }
+      });
+
+      // 音符
+      staff.notes.forEach(function (n) {
+        var m = staff.measures[n.measure];
+        if (!m) return;
+        var x = tickToSec(m.start_tick + n.x_beats * state.tpb) * state.pps;
+        var y = baseY - n.step * gap;
+        ledger_lines_js(n.step).forEach(function (s) {
+          var ly = baseY - s * gap;
+          rctx.strokeStyle = '#4a5a72';
+          rctx.beginPath(); rctx.moveTo(x - gap, ly + .5); rctx.lineTo(x + gap, ly + .5);
+          rctx.stroke();
+        });
+        rctx.fillStyle = '#dfe6f2';
+        rctx.beginPath();
+        rctx.ellipse(x, y, Math.max(2.2, gap * 0.6), Math.max(1.8, gap * 0.42),
+                     -0.3, 0, Math.PI * 2);
+        rctx.fill();
+        rctx.strokeStyle = '#dfe6f2';
+        rctx.beginPath();
+        if (n.stem === 'up') {
+          rctx.moveTo(x + gap * 0.55, y); rctx.lineTo(x + gap * 0.55, y - gap * 3);
+        } else {
+          rctx.moveTo(x - gap * 0.55, y); rctx.lineTo(x - gap * 0.55, y + gap * 3);
+        }
+        rctx.stroke();
+        if (n.accidental) {
+          rctx.fillStyle = '#f2b544';
+          rctx.fillText(n.accidental > 0 ? '♯' : '♭', x - gap * 1.5, y + gap * 0.4);
+        }
+      });
+
+      // 连梁
+      staff.beams.forEach(function (b) {
+        var xs = [], ys = [];
+        b.beats.forEach(function (bt) {
+          staff.notes.forEach(function (n) {
+            if (n.measure === b.measure && n.x_beats === bt) {
+              xs.push(tickToSec(staff.measures[b.measure].start_tick + bt * state.tpb) * state.pps);
+              ys.push(baseY - n.step * gap);
+            }
+          });
+        });
+        if (xs.length < 2) return;
+        var minX = Math.min.apply(null, xs), maxX = Math.max.apply(null, xs);
+        var y = b.dir === 'up' ? Math.min.apply(null, ys) - gap * 3.2
+                               : Math.max.apply(null, ys) + gap * 3.2;
+        rctx.strokeStyle = '#dfe6f2';
+        rctx.lineWidth = Math.max(1.5, gap * 0.35);
+        rctx.beginPath(); rctx.moveTo(minX, y); rctx.lineTo(maxX, y); rctx.stroke();
+        rctx.lineWidth = 1;
+      });
+    });
+    rctx.fillStyle = '#5a6b85';
+    rctx.font = '10px ui-monospace, monospace';
+    rctx.fillText('双谱表（C4 分界）· ' + (lay.note_count || 0) + ' 音符', 6, H - 8);
+  }
+
+  function ledger_lines_js(step) {
+    var out = [];
+    if (step <= -2) { for (var k = -2; k >= step; k -= 2) out.push(k); }
+    else if (step >= 10) { for (var j = 10; j <= step; j += 2) out.push(j); }
+    return out;
   }
 
   // ───────────── 偏移 ─────────────
@@ -2016,12 +3307,60 @@
         : this.value === 'erase' ? '擦除：点音符即删' : '选择：拖框圈选 / 拖音符移动');
     };
     $('followChk').onchange = function () { state._wantScrollPlayhead = this.checked; };
+    $('metroChk').onchange = function () {
+      state.metroOn = this.checked;
+      state.metroIdx = 0;
+      if (this.checked && !_actx) {
+        try { _actx = new (window.AudioContext || window.webkitAudioContext)(); } catch (e) {}
+      }
+      if (this.checked && _actx && _actx.state === 'suspended') _actx.resume();
+      hint(this.checked ? '节拍器开（按 tempo map 打点）' : '节拍器关');
+    };
+    $('scoreChk').onchange = function () {
+      state.view = this.checked ? 'score' : 'roll';
+      if (state.view === 'score') fetchNotation();
+      drawKeys();
+      drawAll();
+      hint(this.checked ? '乐谱视图（第一可见轨）' : '钢琴卷帘视图');
+    };
+    $('rtChk').onchange = function () {
+      state.realtime = this.checked;
+      if (!this.checked && state.rtPlaying) {
+        stopRealtime();
+        $('btnPlay').textContent = '▶ 播放';
+      }
+      hint(this.checked ? '实时试听开：播放用 WebAudio 合成（简易音色）'
+                        : '实时试听关：播放用音频文件 / 时间轴');
+    };
+    $('btnMidi').onclick = connectMidi;
+    $('midiIn').onchange = function () {
+      var id = this.value;
+      if (!state.midi.access) return;
+      state.midi.access.inputs.forEach(function (i) {
+        i.onmidimessage = (i.id === id) ? onMidiMessage : null;
+      });
+      state.midi.active = id;
+      hint('MIDI 输入切换完成');
+    };
+    $('btnRec').onclick = toggleRecord;
+    $('laneSel').onchange = function () {
+      state.lane = this.value;
+      state.ccDrag = null;
+      drawAll();
+      hint('车道：' + (this.value === 'velocity' ? '力度' : laneLabel()));
+    };
 
     $('btnUndo').onclick = undo;
     $('btnRedo').onclick = redo;
     $('btnSave').onclick = saveEdits;
     $('btnReload').onclick = reloadMidi;
-    $('btnQuick').onclick = quickPreview;
+    $('btnQuick').onclick = function () { quickPreview(); };
+    $('btnMixer').onclick = openMixer;
+    $('btnMeta').onclick = openMeta;
+    $('btnStems').onclick = openStems;
+    $('btnVersions').onclick = openVersions;
+    $('dlgClose').onclick = closeDlg;
+    $('dlg').onclick = function (ev) { if (ev.target === $('dlg')) closeDlg(); };
     if ($('btnExport')) $('btnExport').onclick = exportSel;
     $('btnExportMidi').onclick = exportSelectionMidi;
     if ($('btnCopy')) $('btnCopy').onclick = makeBrief;
@@ -2139,6 +3478,12 @@
       if (mod && ev.key.toLowerCase() === 's') { ev.preventDefault(); saveEdits(); return; }
       if (ev.key === 'Delete' || ev.key === 'Backspace') { ev.preventDefault(); removeSelected(); return; }
       if (ev.key === 'q' || ev.key === 'Q') { runOp('quantize', {}); return; }
+      if (ev.key === 'r' || ev.key === 'R') { toggleRecord(); return; }
+      if (ev.key === 'm' || ev.key === 'M') {
+        var mc = $('metroChk'); mc.checked = !mc.checked;
+        mc.dispatchEvent(new Event('change'));
+        return;
+      }
       if (ev.key === 'l' || ev.key === 'L') { toggleLoop(); return; }
       if (ev.key === 'f' || ev.key === 'F') { fitAll(); return; }
       if (ev.key === '?') { $('help').hidden = !$('help').hidden; return; }
@@ -2189,6 +3534,18 @@
       }).catch(function (err) { hint('导入失败：' + err.message, true); });
     });
   }
+
+  // 给自动化 / agent 留一个只读+试音的钩子（不改变任何默认行为）
+  window.__studioTest = {
+    state: state,
+    midiNoteOn: midiNoteOn,
+    midiNoteOff: midiNoteOff,
+    collectPatch: collectPatch,
+    selectPiece: selectPiece,
+    tickToSec: tickToSec,
+    secToTick: secToTick,
+    saveProjectSettings: saveProjectSettings
+  };
 
   // ───────────── 启动 ─────────────
   bind();

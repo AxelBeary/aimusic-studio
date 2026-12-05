@@ -19,13 +19,15 @@ from collections import OrderedDict
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from . import align, instruments, library, midi, ops, theory
+from . import (align, instruments, library, midi, notation, ops,
+                 peaks as peaksmod, project, theory)
 from .config import Paths
 from .edit import save_patch
-from .render import filter_tracks, render as render_preview, trim_wav
+from .render import (apply_mix, filter_tracks, render as render_preview,
+                    render_stems, trim_wav)
 
 WEB = Path(__file__).resolve().parent / 'web'
-CACHE_SCHEMA = 4          # bump when midi.py's output shape changes
+CACHE_SCHEMA = 5          # bump when midi.py's output shape changes
 MAX_UPLOAD = 32 * 1024 * 1024
 
 
@@ -49,6 +51,29 @@ def as_record(value) -> dict:
         return {'ok': True, 'offset': float(value), 'confidence': 1.0,
                 'method': 'manual'}
     return {}
+
+
+def visible_history(app, piece_id: str) -> dict:
+    """History without versions whose saved file is no longer on disk."""
+    doc = project.history(app.paths.data, piece_id)
+    doc['versions'] = [v for v in doc.get('versions') or []
+                       if v.get('piece_id') in app.by_id]
+    return doc
+
+
+def parse_gains(raw) -> dict:
+    """'0:100:64,3:80:20' -> {0: (100, 64), 3: (80, 20)}."""
+    out = {}
+    for part in str(raw or '').split(','):
+        bits = part.split(':')
+        if len(bits) != 3:
+            continue
+        try:
+            out[int(bits[0])] = (max(0, min(127, int(bits[1]))),
+                                 max(0, min(127, int(bits[2]))))
+        except ValueError:
+            continue
+    return out
 
 
 def file_rev(path: Path) -> str:
@@ -119,17 +144,24 @@ class App:
             if not folder.exists():
                 continue
             for f in sorted(folder.glob('*.mid')):
-                self.register(f, group=group, quiet=True)
+                pid = f'{group}/{f.stem}'
+                root = project.source_of(self.paths.data, pid)
+                src = self.by_id.get(root)
+                self.register(f, group=group, quiet=True,
+                              audio=src.audio if src else None)
 
     def register(self, path: Path, group: str = 'session',
-                 title: str | None = None, quiet: bool = False) -> library.Piece:
+                 title: str | None = None, quiet: bool = False,
+                 audio: Path | None = None) -> library.Piece:
         path = Path(path).resolve()
         pid = f'{group}/{path.stem}'
         if pid in self.by_id:
             return self.by_id[pid]
+        if audio is None:
+            local = path.with_suffix('.wav')
+            audio = local if local.exists() else None
         p = library.Piece(id=pid, title=title or path.stem, midi=path,
-                          audio=path.with_suffix('.wav') if path.with_suffix('.wav').exists() else None,
-                          group=group)
+                          audio=audio, group=group)
         self.pieces.append(p)
         self.by_id[p.id] = p
         if not quiet:
@@ -158,11 +190,13 @@ class App:
         trusted = bool(cached.get('ok')) and (
             float(cached.get('confidence') or 0) >= 0.25
             or str(cached.get('method')) in ('manual', 'auto'))
+        hist = project.history(self.paths.data, pid)
         doc.update({'id': pid, 'title': p.title, 'group': p.group,
                     'has_audio': p.audio is not None,
                     'wav': f'/audio/{urllib.parse.quote(pid)}' if p.audio else None,
                     'offset': float(cached.get('offset') or 0.0) if trusted else 0.0,
-                    'rev': file_rev(p.midi)})
+                    'rev': file_rev(p.midi),
+                    'settings': hist.get('settings') or {}})
         self.cache[pid] = doc
         if len(self.cache) > self.cache_max:
             self.cache.popitem(last=False)
@@ -225,13 +259,22 @@ class App:
             if not str(cand).startswith(str(root)) and cand != self.paths.root.resolve():
                 raise ValueError('out_dir must be inside the music root')
             target_dir = cand
-        name = _safe(out_name or f'{p.title}--edited-{_stamp()}') + '.mid'
+        root = project.source_of(self.paths.data, p.id)
+        root_piece = self.by_id.get(root)
+        base_title = root_piece.title if root_piece else p.title
+        name = _safe(out_name or f'{base_title}--edited-{_stamp()}') + '.mid'
         target = target_dir / name
         res = save_patch(p.midi, patch, target)
-        newp = self.register(target, group='edits')
+        newp = self.register(target, group='edits', audio=p.audio)
+        project.record_save(self.paths.data, root, str(p.midi), newp.id, {
+            'updated': res.get('updated', 0), 'added': res.get('added', 0),
+            'deleted': res.get('deleted', 0),
+            'cc_tracks': res.get('cc_tracks', 0),
+            'meta_events': res.get('meta_events', 0),
+        })
         res.update({'piece_id': newp.id, 'title': newp.title,
                     'source': str(p.midi), 'source_untouched': True,
-                    'source_rev': file_rev(p.midi)})
+                    'source_rev': file_rev(p.midi), 'root_piece': root})
         self.pending = []
         self.rev += 1
         return res
@@ -239,7 +282,7 @@ class App:
 
 def make_handler(app: App):
     class H(BaseHTTPRequestHandler):
-        server_version = 'aimusic-studio/0.3'
+        server_version = 'aimusic-studio/0.5'
 
         def log_message(self, fmt, *args):
             s = self.path
@@ -358,6 +401,27 @@ def make_handler(app: App):
                                    'note_count': d['note_count'],
                                    'tracks': len(d['tracks'])})
 
+            if path == '/api/peaks':
+                pid = self._qs('id') or ''
+                p = app.by_id.get(pid)
+                if not p:
+                    return self._json({'error': 'unknown piece'}, 404)
+                if not p.audio:
+                    return self._json({'ok': False, 'detail': 'no audio'})
+                cache = app.paths.cache / ('peaks-' + _safe(pid) + '.json')
+                try:
+                    if cache.exists() and cache.stat().st_mtime >= p.audio.stat().st_mtime:
+                        return self._json(json.loads(cache.read_text(encoding='utf-8')))
+                except (OSError, ValueError):
+                    pass
+                res = peaksmod.peaks(p.audio, buckets=1600)
+                if res.get('ok'):
+                    try:
+                        cache.write_text(json.dumps(res), encoding='utf-8')
+                    except OSError:
+                        pass
+                return self._json(res)
+
             if path == '/api/offset':
                 pid = self._qs('id') or ''
                 force = self._qs('force') in ('1', 'true')
@@ -390,8 +454,23 @@ def make_handler(app: App):
                 return self._preview()
             if path == '/api/preview_range':
                 return self._preview_range()
+            if path == '/api/stems':
+                return self._stems()
+            if path == '/api/history':
+                pid = self._qs('id') or ''
+                if not pid:
+                    return self._json({'error': 'missing id'}, 400)
+                return self._json(visible_history(app, pid))
+            if path == '/api/project':
+                pid = self._qs('id') or ''
+                if not pid:
+                    return self._json({'error': 'missing id'}, 400)
+                return self._json(visible_history(app, pid))
             if path.startswith('/previewfile/'):
-                return self._file(app.paths.previews / path[len('/previewfile/'):])
+                rel = path[len('/previewfile/'):]
+                if '..' in rel or rel.startswith('/'):
+                    return self._json({'error': 'bad path'}, 400)
+                return self._file(app.paths.previews / rel)
 
             return self._json({'error': 'not found', 'path': path}, 404)
 
@@ -414,12 +493,20 @@ def make_handler(app: App):
                 return
             mute = [x for x in (self._qs('mute') or '').split(',') if x.strip()]
             solo = [x for x in (self._qs('solo') or '').split(',') if x.strip()]
+            gains = parse_gains(self._qs('gains'))
             src = p.midi
             tag = ''
-            if mute or solo:
-                tag = '--mix-' + ('m' + '-'.join(mute) if mute else '')                       + ('s' + '-'.join(solo) if solo else '')
+            if mute or solo or gains:
+                tag = '--mix-' + ('m' + '-'.join(mute) if mute else '')
+                tag += ('s' + '-'.join(solo) if solo else '')
+                if gains:
+                    tag += 'g' + str(abs(hash(tuple(sorted(gains.items())))) % 65536)
                 mixed = app.paths.previews / (_safe(pid) + tag + '.src.mid')
-                ok, msg = filter_tracks(p.midi, mixed, mute=mute, solo=solo)
+                if gains:
+                    ok, msg = apply_mix(p.midi, mixed, mute=mute, solo=solo,
+                                        gains=gains)
+                else:
+                    ok, msg = filter_tracks(p.midi, mixed, mute=mute, solo=solo)
                 if not ok:
                     return self._json({'error': 'mix failed', 'detail': msg}, 500)
                 src = mixed
@@ -432,6 +519,35 @@ def make_handler(app: App):
             return self._json({'ok': True, 'url': '/previewfile/' + out.name,
                                'bytes': out.stat().st_size,
                                'muted': mute, 'solo': solo})
+
+        def _stems(self):
+            pid = self._qs('id') or ''
+            p = app.by_id.get(pid)
+            if not p:
+                return self._json({'error': 'unknown piece'}, 404)
+            if not self._need_preview():
+                return
+            mute = [x for x in (self._qs('mute') or '').split(',') if x.strip()]
+            solo = [x for x in (self._qs('solo') or '').split(',') if x.strip()]
+            gains = parse_gains(self._qs('gains'))
+            out_dir = app.paths.previews / 'stems' / _safe(pid)
+            res = render_stems(p.midi, out_dir, app.paths.soundfont,
+                               app.paths.fluidsynth, mute=mute, solo=solo,
+                               gains=gains)
+            if not res.get('ok'):
+                return self._json({'error': 'stem render failed',
+                                   'detail': res.get('detail')}, 500)
+            base = f'/previewfile/stems/{urllib.parse.quote(_safe(pid))}/'
+            for s in res['stems']:
+                s['url'] = base + Path(s['path']).name
+            mix = res.get('mix')
+            return self._json({
+                'ok': True,
+                'stems': [{k: v for k, v in s.items() if k != 'path'}
+                          for s in res['stems']],
+                'mix_url': base + Path(mix).name if mix else None,
+                'detail': res.get('detail'),
+            })
 
         def _preview_range(self):
             pid = self._qs('id') or ''
@@ -507,7 +623,8 @@ def make_handler(app: App):
                 if not isinstance(patch, dict):
                     return self._json({'error': 'bad patch'}, 400)
                 if not any(patch.get(k) for k in ('updates', 'deletes', 'adds',
-                                                  'track_edits')):
+                                                  'track_edits', 'cc_edits',
+                                                  'meta_edits')):
                     return self._json({'error': 'empty patch'}, 400)
                 out = data.get('out') or {}
                 try:
@@ -544,6 +661,32 @@ def make_handler(app: App):
                                    'before': len(notes), 'after': len(after),
                                    'changed': sum(1 for a, b in zip(after, notes)
                                                   if a != b)})
+
+            if u.path == '/api/notation':
+                pid = str(data.get('piece') or '')
+                try:
+                    doc = app.load(pid)
+                except KeyError:
+                    return self._json({'error': 'unknown piece'}, 404)
+                tr = data.get('track')
+                filters = {'tracks': [int(tr)]} if tr is not None else {}
+                notes = ops.select(doc, **filters)
+                bars = [[b[5], b[6]] for b in (doc.get('bars') or [])
+                        if len(b) > 6]
+                # grand staff: upper (treble) / lower (bass), split at middle C
+                upper = [n for n in notes if int(n['pitch']) >= 60]
+                lower = [n for n in notes if int(n['pitch']) < 60]
+                staves = []
+                for clef, part in (('treble', upper), ('bass', lower)):
+                    if not part:
+                        continue
+                    lay = notation.layout(part, doc['tpb'], bars=bars,
+                                          clef=clef)
+                    lay['clef'] = clef
+                    staves.append(lay)
+                total = sum(len(s['notes']) for s in staves)
+                return self._json({'ok': True, 'track': tr, 'staves': staves,
+                                   'tpb': doc['tpb'], 'note_count': total})
 
             if u.path == '/api/key':
                 pid = str(data.get('piece') or '')
@@ -602,6 +745,18 @@ def make_handler(app: App):
                         pid, float(data['offset']),
                         source=str(data.get('source') or 'manual')))
                 return self._json(app.get_offset(pid, force=bool(data.get('force'))))
+
+            if u.path == '/api/project':
+                pid = str(data.get('id') or '')
+                if not pid:
+                    return self._json({'error': 'missing id'}, 400)
+                if 'settings' in data:
+                    root = project.source_of(app.paths.data, pid)
+                    doc = project.save_settings(app.paths.data, root,
+                                                data.get('settings') or {})
+                    return self._json({'ok': True, 'source': root,
+                                       'settings': doc.get('settings') or {}})
+                return self._json(visible_history(app, pid))
 
             if u.path == '/api/open':
                 raw = str(data.get('path') or '')

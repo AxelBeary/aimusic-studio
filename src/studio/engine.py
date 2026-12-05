@@ -44,6 +44,8 @@ class Engine:
 
     def doc(self, piece) -> dict:
         if isinstance(piece, str):
+            if piece.lower().endswith(('.mid', '.midi')) and Path(piece).exists():
+                return midi.build(Path(piece))
             piece = self.find(piece)
         return midi.build(piece.midi)
 
@@ -136,6 +138,47 @@ class Engine:
         target = self._out(piece, 'patch', out, out_dir)
         res = save_patch(piece.midi, patch, target)
         res.update({'source': str(piece.midi), 'source_untouched': True})
+        return res
+
+
+    # ---- controller lanes / file-wide meta / project history ----
+    def set_cc(self, piece, index: int, controller, points: list,
+               *, out: str | None = None, out_dir: str | None = None) -> dict:
+        if isinstance(piece, str):
+            piece = self.find(piece)
+        target = self._out(piece, 'cc', out, out_dir)
+        res = save_patch(piece.midi, {'cc_edits': [{
+            'index': int(index), 'controller': controller,
+            'points': [[int(p[0]), int(p[1])] for p in points]}]}, target)
+        res.update({'source': str(piece.midi), 'source_untouched': True})
+        return res
+
+    def edit_meta(self, piece, meta: dict, *, out: str | None = None,
+                  out_dir: str | None = None) -> dict:
+        if isinstance(piece, str):
+            piece = self.find(piece)
+        if not meta:
+            raise ValueError('meta must contain tempo / time_signatures / markers')
+        target = self._out(piece, 'meta', out, out_dir)
+        res = save_patch(piece.midi, {'meta_edits': dict(meta)}, target)
+        res.update({'source': str(piece.midi), 'source_untouched': True})
+        return res
+
+    def history(self, piece) -> dict:
+        from . import project
+        if isinstance(piece, str):
+            piece = self.find(piece)
+        return project.history(self.paths.data, piece.id)
+
+    def stems(self, piece, *, mute=(), solo=None, gains=None) -> dict:
+        from .render import render_stems
+        if isinstance(piece, str):
+            piece = self.find(piece)
+        out_dir = self.paths.previews / 'stems' / piece.id.replace('/', '_')
+        res = render_stems(piece.midi, out_dir, self.paths.soundfont,
+                           self.paths.fluidsynth, mute=mute, solo=solo,
+                           gains=gains)
+        res['dir'] = str(out_dir)
         return res
 
     # ---- audio offset ----

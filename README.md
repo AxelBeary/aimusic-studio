@@ -8,6 +8,8 @@ layer, and a two-way channel so it knows what you just changed.
 
 ![piano roll + velocity + multi-track timeline](docs/screenshot.png)
 
+![grand staff notation view](docs/score.png)
+
 ```bash
 # straight from GitHub (works now)
 pip install "git+https://github.com/AxelBeary/aimusic-studio"
@@ -59,10 +61,54 @@ staccato · fixed length · humanize · reverse · velocity ramp up/down ·
 scale velocity · swing 50%/100% · snap to scale · insert/delete a time range
 
 ### Tracks
-- mute / solo (affects display and export; preview re-renders from MIDI)
+- mute / solo (affects display, export and the re-rendered preview)
 - show / hide, rename, change GM program
 - filter by instrument: pick a GM category or a specific program, or search by name
 - drum tracks are recognised from channel 10 and labelled `Drums`
+- **mixer**: per-track volume / pan (written back as CC7/CC10), mute, solo,
+  and "listen to the mix" (renders from MIDI with those settings)
+
+### Controller lanes (automation)
+- a lane switch under the roll: **velocity, CC1 modulation, CC2 breath,
+  CC7 volume, CC10 pan, CC11 expression, CC64 sustain, CC71 resonance,
+  CC74 brightness, pitch bend**
+- click empty space to add a point, drag to shape, right-click to delete
+- written back to the MIDI as real CC / pitch-wheel events; external
+  controllers' CC messages land in the selected lane while you play
+
+### Record & play
+- **metronome** that follows the tempo map (accent on bar starts)
+- **Web MIDI input**: connect a keyboard, hear it through WebAudio, and
+  **record** what you play into the current track (grid-snapped)
+- **tempo / time signature / markers** editor — writes back to the MIDI
+- **version history**: every save is recorded per root piece; reopen any version
+- **stem export**: one WAV per track plus a mixdown, respecting mute/solo/volume
+- **real-time preview**: a WebAudio synth plays the whole arrangement immediately
+  (simple triangle voices — for checking, not for listening)
+
+### Arrangement (clips & sections)
+- **clips**: box-select a range, "用选区建 Clip" stamps a coloured block on the
+  timeline lane; drag the block to move its notes, right-click to drop the block
+  (notes stay), double-click to rename
+- **sections**: named ranges with a role (intro / verse / chorus / bridge / outro),
+  drawn across the ruler; a panel lists and deletes them
+- clips and sections live in the project file, not in the MIDI
+
+### Drum grid
+- for drum tracks (channel 10): a 16th-note step grid over two bars (or the loop
+  region) — click to toggle a hit, one row per GM drum key
+
+### Waveform
+- the audio file's envelope is drawn behind the timeline, so you can see the
+  song's shape while you edit the MIDI
+- decoded in the browser (mp3 / ogg / wav / flac), with a server-side WAV
+  fallback for headless use
+
+### Score view
+- toggle **乐谱** for a grand staff (treble above C4, bass below) with barlines,
+  measure numbers, accidentals, ledger lines, stems and simple beams
+- it is a *reading* view built from the same document — no music-font engine,
+  no ties/dots/tuplets; edits still happen in the piano roll
 
 ### Theory
 - scale snapping (15 scales) so "write it in C lydian" is an operation, not a wish
@@ -134,6 +180,10 @@ aimusic-studio check                # diagnose the environment
 | `add PIECE --track N --pitch P --tick T --dur D` | — | add one note |
 | `delete PIECE --ids 0:12,0:15` | — | delete notes by id |
 | `set-track PIECE --index N [--name/--program/--volume/--pan]` | — | track properties |
+| `cc PIECE --track N --controller C --points 0:0,480:64` | — | replace one CC / pitch-bend lane |
+| `meta PIECE --tempo 0:90 --marker 0:intro` | — | replace tempo / time signatures / markers |
+| `history PIECE` | — | saved-version history |
+| `stems PIECE` | — | one WAV per track + mixdown |
 | `offset PIECE [--force]` | — | estimate audio ↔ MIDI time offset |
 | `mcp` | — | run as an MCP stdio server |
 | `check` | — | self-diagnose |
@@ -208,10 +258,29 @@ claude mcp add aimusic -- python -m studio.cli mcp --root D:/music
 | `save_patch` | low-level all-or-nothing patch |
 | `read_selection` | what the human selected |
 | `read_pending_edits` | what the human dragged, unsaved |
+| `set_cc` | replace a CC / pitch-bend lane → new file |
+| `edit_meta` | replace tempo map / time signatures / markers → new file |
+| `history` | saved versions of a piece |
+| `render_stems` | per-track WAVs + mixdown |
 | `offset` | audio ↔ MIDI alignment in seconds |
 | `quick_preview` | render a preview WAV |
 
 ---
+
+## What this is not (and why)
+
+The architecture is a local Python process + a browser tab with zero build step.
+That buys "pip install and go", and it costs three things on purpose:
+
+- **No plugin hosting (VST/AU/CLAP).** That needs a native host and a process
+  bridge; it is not a feature you can bolt onto a stdlib HTTP server.
+- **No low-latency audio recording / monitoring.** Recording a microphone
+  properly needs an audio device with sub-10 ms buffering, not HTTP + WebAudio.
+- **No sample-accurate real-time engine.** Playback either follows your rendered
+  WAV, or the built-in WebAudio synth (good enough to check notes, not to mix).
+
+Everything else in the DAW scorecard — editing, arrangement clips, CC lanes,
+tempo/keys, mixer, stems, versions, notation, metronome, MIDI in/out — is here.
 
 ## Architecture, and why it's shaped this way
 
@@ -297,6 +366,8 @@ recompute deltas. There is a regression test for exactly this.
 | Ctrl+E | export selection as .mid |
 | Delete | delete selected notes |
 | Ctrl+Z / Ctrl+Shift+Z | undo / redo |
+| R | record from MIDI input into the current track |
+| M | metronome on / off |
 | Esc | clear selection |
 | Alt+drag | temporarily ignore snap |
 

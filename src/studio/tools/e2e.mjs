@@ -121,6 +121,161 @@ log('insertbar', await hint());
 log('rev_endpoint', await page.evaluate(() =>
   fetch('/api/rev').then(r => r.json()).then(j => Object.keys(j).join('+'))));
 
+
+// --- 11. CC lane: add a point and save it ---
+await page.selectOption('#laneSel', '1');
+await page.waitForTimeout(200);
+const velBox = await page.evaluate(() => {
+  const r = document.getElementById('velCanvas').getBoundingClientRect();
+  return { x: r.left + 160, y: r.top + r.height * 0.5 };
+});
+await page.mouse.click(velBox.x, velBox.y);
+await page.waitForTimeout(200);
+log('cc_lane', await hint());
+const ccBefore = await page.evaluate(() =>
+  Object.keys(window.__studioTest.state.ccDirty).length);
+log('cc_dirty_tracks', String(ccBefore));
+
+// --- 12. mixer dialog ---
+await page.click('#btnMixer');
+await page.waitForTimeout(250);
+log('mixer_rows', String(await page.locator('#mixBody tr').count()));
+await page.evaluate(() => {
+  const inp = document.querySelector('#mixBody tr input[data-f="volume"]');
+  inp.value = '42';
+  inp.dispatchEvent(new Event('input', { bubbles: true }));
+});
+await page.waitForTimeout(150);
+log('mixer_changed', await page.evaluate(() => {
+  const t = window.__studioTest.state.doc.tracks[0];
+  return t.name + ':' + t.volume;
+}));
+await page.click('#dlgClose');
+
+// --- 13. time/key dialog: add a marker and apply ---
+await page.click('#btnMeta');
+await page.waitForTimeout(250);
+await page.click('#addMark');
+await page.waitForTimeout(150);
+await page.click('#dlgActions button.primary');
+await page.waitForFunction(() => /已写入|失败/.test(document.getElementById('hint').textContent), { timeout: 30000 });
+log('meta_apply', await hint());
+
+// --- 14. versions dialog ---
+await page.click('#btnVersions');
+await page.waitForTimeout(500);
+log('versions', (await page.textContent('#verList')).slice(0, 80));
+await page.click('#dlgClose');
+
+// --- 15. metronome toggle (no audio assertions, just no errors) ---
+await page.check('#metroChk');
+await page.waitForTimeout(400);
+await page.uncheck('#metroChk');
+log('metronome', await hint());
+
+// --- 16. record two notes via the test hook ---
+await page.evaluate(() => { window.__studioTest.state.playT = 5; });
+await page.click('#btnRec');
+await page.waitForTimeout(150);
+await page.evaluate(() => window.__studioTest.midiNoteOn(60, 100));
+await page.evaluate(() => { window.__studioTest.state.playT = 6; });
+await page.evaluate(() => window.__studioTest.midiNoteOff(60));
+await page.waitForTimeout(150);
+await page.click('#btnRec');
+await page.waitForTimeout(250);
+log('record', await hint());
+log('recorded_notes', await page.evaluate(() =>
+  window.__studioTest.state.doc.tracks.reduce((a, t) =>
+    a + t.notes.filter(n => String(n[4]).indexOf('new:') === 0).length, 0)));
+
+// --- 17. clip: create from selection + drag on the timeline ---
+await page.keyboard.press('Escape');
+const rollBox = await page.evaluate(() => {
+  const r = document.getElementById('roll').getBoundingClientRect();
+  return { x: r.left + 80, y: r.top + 120, w: 260, h: 120 };
+});
+await page.mouse.move(rollBox.x, rollBox.y);
+await page.mouse.down();
+await page.mouse.move(rollBox.x + rollBox.w, rollBox.y + rollBox.h, { steps: 8 });
+await page.mouse.up();
+await page.waitForTimeout(200);
+await page.selectOption('#moreOps', 'clip-create');
+await page.waitForTimeout(400);
+log('clip_create', await hint());
+log('regions', await page.evaluate(() => {
+  const st = window.__studioTest.state;
+  return JSON.stringify({ n: st.regions.length,
+    start: st.regions[0] ? st.regions[0].start_tick : null });
+}));
+const dragFrom = await page.evaluate(() => {
+  const st = window.__studioTest.state;
+  const r = st.regions[0];
+  if (!r) return null;
+  const br = document.getElementById('timeline').getBoundingClientRect();
+  return { x: br.left + window.__studioTest.tickToSec(r.start_tick) * st.pps + 20,
+           y: br.top + 62 };
+});
+if (dragFrom) {
+  await page.mouse.move(dragFrom.x, dragFrom.y);
+  await page.mouse.down();
+  await page.mouse.move(dragFrom.x + 40, dragFrom.y, { steps: 6 });
+  await page.mouse.up();
+  await page.waitForTimeout(300);
+  log('clip_drag', await hint());
+  log('clip_after', await page.evaluate(() =>
+    JSON.stringify({ start: window.__studioTest.state.regions[0].start_tick })));
+}
+
+// --- 18. drum grid ---
+await page.selectOption('#moreOps', 'drums');
+await page.waitForTimeout(450);
+const drumOk = await page.evaluate(() => !!document.getElementById('drumBody'));
+log('drum_grid', String(drumOk));
+if (drumOk) {
+  const before = await page.evaluate(() => window.__studioTest.state.doc.tracks
+    .reduce((a, t) => a + t.notes.length, 0));
+  await page.click('#drumBody button.step');
+  await page.waitForTimeout(300);
+  const after = await page.evaluate(() => window.__studioTest.state.doc.tracks
+    .reduce((a, t) => a + t.notes.length, 0));
+  log('drum_toggle', before + '->' + after);
+  await page.click('#dlgClose');
+} else {
+  log('drum_hint', await hint());
+}
+
+// --- 19. realtime synth ---
+await page.check('#rtChk');
+await page.click('#btnPlay');
+await page.waitForTimeout(600);
+log('realtime', await page.evaluate(() => String(window.__studioTest.state.rtPlaying)));
+await page.click('#btnPlay');
+await page.waitForTimeout(250);
+log('realtime_stop', await page.evaluate(() => String(window.__studioTest.state.rtPlaying)));
+await page.uncheck('#rtChk');
+
+// --- 20. score view (notation layout) ---
+await page.check('#scoreChk');
+await page.waitForTimeout(900);
+log('score_view', await page.evaluate(() => {
+  const n = window.__studioTest.state.notation;
+  return n && n.ok ? (n.clef + ' measures=' + n.measures.length + ' notes=' + n.note_count)
+                   : ('fail ' + JSON.stringify(n && n.detail));
+}));
+await page.uncheck('#scoreChk');
+await page.waitForTimeout(250);
+
+// --- 21. waveform peaks ---
+await page.waitForFunction(() => window.__studioTest.state.peaks ||
+  window.__studioTest.state.peaksErr, { timeout: 10000 }).catch(() => {});
+log('peaks', await page.evaluate(() => {
+  const st = window.__studioTest.state;
+  const p = st.peaks;
+  if (p && p.ok) return 'buckets=' + p.buckets.length + ' dur=' + p.duration.toFixed(1) +
+    ' src=' + (p.source || 'server');
+  return 'none; err=' + (st.peaksErr || 'no error recorded');
+}));
+
 // --- 9. pending edits reached the server ---
 await page.waitForTimeout(800);
 const pend = await page.evaluate(() => fetch('/api/pending_edits').then(r => r.json()));
