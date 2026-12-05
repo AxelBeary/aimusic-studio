@@ -17,7 +17,7 @@ pip install "git+https://github.com/AxelBeary/aimusic-studio"
 # or, once it is on PyPI:
 pip install aimusic-studio
 
-aimusic-studio --root ~/Music/project
+aimusic-studio --root ./music-project
 ```
 
 That's it. No Node, no bundler, no build step. It opens a browser tab.
@@ -396,7 +396,7 @@ recompute deltas. There is a regression test for exactly this.
 pip install -e .[dev]
 python -m pytest tests/ -q          # python side, no browser needed
 node --check web/app.js             # JS syntax
-node tools/e2e.mjs http://127.0.0.1:8770/   # real browser smoke (needs msedge)
+node tools/e2e.mjs "$STUDIO_URL"   # set to the local Studio URL (needs msedge)
 ```
 
 ## Safety
@@ -407,6 +407,8 @@ node tools/e2e.mjs http://127.0.0.1:8770/   # real browser smoke (needs msedge)
 - the server binds `127.0.0.1` by default; `serve --host <address>` is an explicit opt-in to another interface and has no authentication, so use it only on a trusted network
 - room registration is atomic and generation-scoped; restarting clears its message queue and listen cursor
 - the mailbox lives in memory; restarting clears it
+- co-writing proposal details and candidates currently live in memory too; restart clears pending proposals
+- the same-origin proposal decision check is a cooperative local workflow, not authentication against same-account code; see [CO-WRITING](docs/CO-WRITING.md)
 - no telemetry, no network calls except what you configure
 
 ## License
