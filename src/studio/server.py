@@ -745,10 +745,8 @@ def make_handler(app: App):
                 if not isinstance(data, dict):
                     return self._json({'error': 'request must be an object'}, 400)
                 if u.path.endswith('/decision') and (
-                    self.headers.get('Origin') not in {
-                        f'http://127.0.0.1:{self.server.server_port}',
-                        f'http://localhost:{self.server.server_port}',
-                    } or self.headers.get_content_type() != 'application/json'
+                    self.headers.get('Origin') != f"http://{self.headers.get('Host', '')}"
+                    or self.headers.get_content_type() != 'application/json'
                 ):
                     return self._json({'error': 'open the local Studio page to review'}, 403)
                 try:

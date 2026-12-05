@@ -34,6 +34,7 @@ import sys
 import threading
 import time
 from pathlib import Path
+from uuid import uuid4
 
 from . import __version__, library
 from .config import resolve
@@ -124,8 +125,10 @@ def cmd_serve(args):
     def start_and_register():
         srv = server.serve(paths, pieces, host=args.host, port=args.port)
         port = srv.server_address[1]
-        room.Client(port, paths).write_state({'port': port, 'pid': os.getpid(),
-                                              'opened_at': time.time()})
+        room.Client(port, paths, host=args.host).write_state(
+            {'port': port, 'host': args.host, 'pid': os.getpid(),
+             'opened_at': time.time(), 'instance_id': uuid4().hex},
+            replace_instance=True)
         return srv, port
 
     locked_by_parent = os.environ.get('AIMUSIC_STARTUP_LOCK_HELD') == '1'
@@ -144,9 +147,10 @@ def cmd_serve(args):
     # second manual serve cannot bind/register a separate in-memory room in the
     # small window between socket bind and serve_forever().
     with room._startup_lock(paths):
-        existing = room.find_port(paths, host=args.host)
+        existing = room.find_port(paths)
         if existing is not None:
-            print(f'Studio already running for this library: http://{args.host}:{existing}/')
+            existing_client = room.Client(existing, paths)
+            print(f'Studio already running for this library: http://{existing_client.host}:{existing}/')
             return 0
         srv, port = start_and_register()
         thread = threading.Thread(target=srv.serve_forever,

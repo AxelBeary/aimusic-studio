@@ -404,7 +404,8 @@ node tools/e2e.mjs http://127.0.0.1:8770/   # real browser smoke (needs msedge)
 - source files are opened read-only, always
 - edits go to a timestamped copy; nothing is overwritten
 - a save is refused if the file changed underneath you (optimistic lock)
-- the server binds `127.0.0.1` only
+- the server binds `127.0.0.1` by default; `serve --host <address>` is an explicit opt-in to another interface and has no authentication, so use it only on a trusted network
+- room registration is atomic and generation-scoped; restarting clears its message queue and listen cursor
 - the mailbox lives in memory; restarting clears it
 - no telemetry, no network calls except what you configure
 

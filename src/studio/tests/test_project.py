@@ -70,11 +70,16 @@ def test_lineage_is_cycle_safe(tmp_path):
 def test_record_save_restores_full_history_when_link_fails(tmp_path, monkeypatch):
     for i in range(project.VERSION_CAP):
         project.record_save(tmp_path, 'song', '/music/song.mid', f'edits/v{i}', {})
-    before = project.history(tmp_path, 'song')['versions']
+    before = project.load(tmp_path, 'song')['versions']
+    assert len(before) == project.VERSION_CAP
+    oldest = before[0]['piece_id']
+
     def fail_link(*args, **kwargs):
         raise OSError('simulated unavailable lineage index')
 
     monkeypatch.setattr(project, 'link', fail_link)
     with pytest.raises(OSError, match='simulated'):
         project.record_save(tmp_path, 'song', '/music/song.mid', 'edits/failing', {})
-    assert project.history(tmp_path, 'song')['versions'] == before
+    after = project.load(tmp_path, 'song')['versions']
+    assert len(after) == project.VERSION_CAP
+    assert after == before and after[0]['piece_id'] == oldest

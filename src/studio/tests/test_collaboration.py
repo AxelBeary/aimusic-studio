@@ -255,6 +255,16 @@ def test_decision_requires_same_origin_json(origin, music, headers):
     assert files_under(music.root) == baseline
 
 
+def test_decision_accepts_same_origin_on_registered_non_loopback_host(origin):
+    payload = proposal_body(origin)
+    proposal_id = propose(origin, payload)['id']
+    addr = urlsplit(origin)
+    host = f'192.0.2.44:{addr.port}'
+    status, body = decide(origin, proposal_id, 'accept',
+                          headers={'Origin': f'http://{host}', 'Host': host})
+    assert status == 200 and body['proposal']['status'] == 'accepted'
+
+
 def test_cached_piece_revision_tracks_exact_midi_bytes(origin, music):
     before = get(origin, '/api/piece/song')
     source = music.root / 'song.mid'

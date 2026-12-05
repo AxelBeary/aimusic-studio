@@ -28,6 +28,7 @@ import urllib.parse
 import urllib.request
 import webbrowser
 from pathlib import Path
+from uuid import uuid4
 
 from .config import Paths
 
@@ -35,8 +36,12 @@ DEFAULT_PORTS = tuple(range(8770, 8782))
 
 
 # ────────────────────────── transport ──────────────────────────
+def _client_host(host: str) -> str:
+    return '127.0.0.1' if host in ('', '0.0.0.0', '::') else host
+
+
 def _alive(port: int, paths: Paths, timeout: float = 0.6, host: str = '127.0.0.1') -> bool:
-    host = '127.0.0.1' if host in ('', '0.0.0.0') else host
+    host = _client_host(host)
     try:
         with urllib.request.urlopen(f'http://{host}:{port}/api/health',
                                     timeout=timeout) as r:
@@ -51,9 +56,15 @@ def _alive(port: int, paths: Paths, timeout: float = 0.6, host: str = '127.0.0.1
 class Client:
     """Talks to a running server. Created with an explicit port or by discovery."""
 
-    def __init__(self, port: int, paths: Paths):
+    def __init__(self, port: int, paths: Paths, host: str | None = None):
         self.port = port
         self.paths = paths
+        try:
+            state = json.loads((paths.data / 'room_state.json').read_text(encoding='utf-8'))
+        except Exception:
+            state = {}
+        self.host = _client_host(host or state.get('host') or '127.0.0.1')
+        self.instance_id = state.get('instance_id')
 
     # ---- state file helpers ----
     @property
@@ -66,20 +77,39 @@ class Client:
         except Exception:
             return {}
 
-    def write_state(self, d: dict) -> None:
+    def write_state(self, d: dict, *, replace_instance: bool = False) -> None:
         self._state_file.parent.mkdir(parents=True, exist_ok=True)
-        self._state_file.write_text(json.dumps(d, ensure_ascii=False, indent=2),
-                                    encoding='utf-8')
+        with _state_lock(self.paths):
+            current = self.read_state()
+            current_id = current.get('instance_id')
+            if self.instance_id and current_id != self.instance_id:
+                return  # a delayed writer from a stopped Studio instance
+            if replace_instance:
+                state = dict(d)  # a restarted room has its own sequence and cursor
+            else:
+                if current_id and not self.instance_id and d.get('instance_id') != current_id:
+                    return
+                state = {**current, **d}
+                if 'last_seen' in d and 'last_seen' in current:
+                    state['last_seen'] = max(current['last_seen'], d['last_seen'])
+            tmp = self._state_file.with_name(
+                f'.{self._state_file.name}.{os.getpid()}.{uuid4().hex}.tmp')
+            try:
+                tmp.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding='utf-8')
+                os.replace(tmp, self._state_file)
+                self.instance_id = state.get('instance_id')
+            finally:
+                tmp.unlink(missing_ok=True)
 
     # ---- HTTP ----
     def get(self, path: str, timeout: float = 60):
-        with urllib.request.urlopen(f'http://127.0.0.1:{self.port}{path}',
+        with urllib.request.urlopen(f'http://{self.host}:{self.port}{path}',
                                     timeout=timeout) as r:
             return json.loads(r.read().decode('utf-8'))
 
     def post(self, path: str, body: dict, timeout: float = 60):
         data = json.dumps(body, ensure_ascii=False).encode('utf-8')
-        req = urllib.request.Request(f'http://127.0.0.1:{self.port}{path}',
+        req = urllib.request.Request(f'http://{self.host}:{self.port}{path}',
                                      data=data,
                                      headers={'Content-Type': 'application/json'})
         with urllib.request.urlopen(req, timeout=timeout) as r:
@@ -105,12 +135,13 @@ class Client:
 
 
 # ────────────────────────── discovery / launch ──────────────────────────
-def find_port(paths: Paths, ports=DEFAULT_PORTS, host: str = '127.0.0.1') -> int | None:
+def find_port(paths: Paths, ports=DEFAULT_PORTS, host: str | None = None) -> int | None:
     st = {}
     try:
         st = json.loads((paths.data / 'room_state.json').read_text(encoding='utf-8'))
     except Exception:
         pass
+    host = _client_host(host or st.get('host') or '127.0.0.1')
     p = st.get('port')
     if isinstance(p, int) and _alive(p, paths, host=host):
         return p
@@ -121,10 +152,9 @@ def find_port(paths: Paths, ports=DEFAULT_PORTS, host: str = '127.0.0.1') -> int
 
 
 @contextlib.contextmanager
-def _startup_lock(paths: Paths):
-    """Serialize server discovery and launch across processes for this library."""
-    paths.data.mkdir(parents=True, exist_ok=True)
-    with (paths.data / 'room_startup.lock').open('a+b') as handle:
+def _file_lock(path: Path):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open('a+b') as handle:
         if os.name == 'nt':
             import msvcrt
             handle.seek(0)
@@ -148,18 +178,46 @@ def _startup_lock(paths: Paths):
                 fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
 
 
-def ensure_server(paths: Paths, host='127.0.0.1', ports=DEFAULT_PORTS) -> tuple[Client, bool]:
+@contextlib.contextmanager
+def _startup_lock(paths: Paths):
+    """Serialize server discovery and launch across processes for this library."""
+    with _file_lock(paths.data / 'room_startup.lock'):
+        yield
+
+
+@contextlib.contextmanager
+def _state_lock(paths: Paths):
+    """Serialize read/merge/replace so stale room-state writes cannot win."""
+    with _file_lock(paths.data / 'room_state.lock'):
+        yield
+
+
+def _stop_child(proc) -> None:
+    """Terminate and reap a spawned server before releasing its startup lock."""
+    try:
+        proc.terminate()
+    except OSError:
+        pass
+    try:
+        proc.wait(timeout=3)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait(timeout=3)
+
+
+def ensure_server(paths: Paths, host: str | None = None, ports=DEFAULT_PORTS) -> tuple[Client, bool]:
     """Return (client, freshly_started), coordinating process-wide startup."""
     with _startup_lock(paths):
-        port = find_port(paths, ports)
+        port = find_port(paths, ports, host=host)
         if port:
-            return Client(port, paths), False
+            return Client(port, paths, host=host), False
 
+        host = _client_host(host or '127.0.0.1')
         creationflags = 0
         if os.name == 'nt':
             creationflags = 0x00000008 | 0x00000200   # DETACHED_PROCESS | NEW_PROCESS_GROUP
         cmd = [sys.executable, '-m', 'studio.cli', 'serve',
-               '--root', str(paths.root), '--port', str(ports[0])]
+               '--root', str(paths.root), '--host', host, '--port', str(ports[0])]
         env = {**os.environ, 'AIMUSIC_DATA': str(paths.data.resolve()),
                'AIMUSIC_STARTUP_LOCK_HELD': '1'}
         package_parent = str(Path(__file__).resolve().parents[1])
@@ -167,13 +225,21 @@ def ensure_server(paths: Paths, host='127.0.0.1', ports=DEFAULT_PORTS) -> tuple[
         proc = subprocess.Popen(cmd, cwd=str(paths.root), creationflags=creationflags, env=env,
                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                 stdin=subprocess.DEVNULL)
-        for _ in range(80):
-            time.sleep(0.25)
-            p = find_port(paths, ports)
-            if p:
-                c = Client(p, paths)
-                c.write_state({'port': p, 'pid': proc.pid, 'opened_at': time.time()})
-                return c, True
+        try:
+            for _ in range(80):
+                time.sleep(0.25)
+                p = find_port(paths, ports, host=host)
+                if p:
+                    c = Client(p, paths, host=host)
+                    c.write_state({'port': p, 'host': host, 'pid': proc.pid,
+                                   'opened_at': time.time()})
+                    return c, True
+        except BaseException:
+            # Includes Ctrl+C: the child bypasses startup locking while this
+            # parent owns it, so never release the lock with a live child.
+            _stop_child(proc)
+            raise
+        _stop_child(proc)
         raise SystemExit('server did not come up; check that no other process holds '
                          f'ports {ports[0]}-{ports[-1]}')
 
@@ -181,7 +247,7 @@ def ensure_server(paths: Paths, host='127.0.0.1', ports=DEFAULT_PORTS) -> tuple[
 def open_window(paths: Paths, *, say: str | None = None,
                 browser: bool = True) -> tuple[str, bool, Client]:
     client, fresh = ensure_server(paths)
-    url = f'http://127.0.0.1:{client.port}/'
+    url = f'http://{client.host}:{client.port}/'
     if browser:
         webbrowser.open(url)
     if say:
