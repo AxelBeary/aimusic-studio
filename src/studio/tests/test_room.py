@@ -46,16 +46,22 @@ def test_manual_server_registers_then_waits_for_health_before_unlock(monkeypatch
         Client = fake_client
         @staticmethod
         def _startup_lock(_paths):
-            from contextlib import nullcontext
-            events.append('lock')
-            return nullcontext()
+            from contextlib import contextmanager
+
+            @contextmanager
+            def lock():
+                events.append('lock')
+                yield
+                events.append('unlock')
+
+            return lock()
         @staticmethod
         def find_port(_paths, host='127.0.0.1'):
             events.append('find')
             return None
         @staticmethod
         def _alive(_port, _paths, timeout=0.6, host='127.0.0.1'):
-            events.append('health')
+            events.append(('health', host))
             return True
 
     class ServerModule:
@@ -78,6 +84,7 @@ def test_manual_server_registers_then_waits_for_health_before_unlock(monkeypatch
                         lambda **kwargs: type('Thread', (), {'start': lambda self: events.append('serve'),
                                                              'join': lambda self: None})())
     monkeypatch.setattr('studio.server.serve', ServerModule.serve)
-    args = argparse.Namespace(host='127.0.0.1', port=18892)
+    monkeypatch.delenv('AIMUSIC_STARTUP_LOCK_HELD', raising=False)
+    args = argparse.Namespace(host='192.0.2.1', port=18892)
     cli.cmd_serve(args)
-    assert events.index('bind') < events.index('serve') < events.index('health')
+    assert events == ['lock', 'find', 'bind', 'register', 'serve', ('health', args.host), 'unlock']

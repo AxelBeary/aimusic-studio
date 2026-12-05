@@ -146,19 +146,20 @@ def cmd_serve(args):
     with room._startup_lock(paths):
         existing = room.find_port(paths, host=args.host)
         if existing is not None:
-            print(f'Studio already running for this library: http://127.0.0.1:{existing}/')
+            print(f'Studio already running for this library: http://{args.host}:{existing}/')
             return 0
         srv, port = start_and_register()
         thread = threading.Thread(target=srv.serve_forever,
                                   name='studio-http', daemon=True)
         thread.start()
         deadline = time.monotonic() + 20
-        while time.monotonic() < deadline and not room._alive(port, paths, host=args.host):
+        while not room._alive(port, paths, host=args.host):
+            if time.monotonic() >= deadline:
+                srv.shutdown()
+                thread.join(timeout=3)
+                srv.server_close()
+                raise SystemExit(f'Studio health check failed on port {port}')
             time.sleep(0.05)
-        if not room._alive(port, paths, host=args.host):
-            srv.shutdown()
-            thread.join(timeout=3)
-            raise SystemExit(f'Studio health check failed on port {port}')
 
     print(f'http://{args.host}:{port}/')
     print(f'  root: {paths.root}')

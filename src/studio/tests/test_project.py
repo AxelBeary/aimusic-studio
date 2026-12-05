@@ -1,6 +1,8 @@
 """Tests for project sidecar state (version history, mix settings, lineage)."""
 import json
 import sys
+
+import pytest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
@@ -46,12 +48,17 @@ def test_version_cap(tmp_path):
     assert doc['versions'][-1]['piece_id'] == f'edits/v{project.VERSION_CAP + 4}'
 
 
-def test_source_named_lineage_does_not_collide_with_link_map(tmp_path):
-    project.record_save(tmp_path, 'lineage', '/music/lineage.mid', 'edits/lineage-v1', {})
-    assert project.history(tmp_path, 'edits/lineage-v1')['source'] == 'lineage'
-    assert len(project.history(tmp_path, 'lineage')['versions']) == 1
-    assert (tmp_path / 'projects' / '.lineage' / 'links.json').is_file()
-    assert (tmp_path / 'projects' / 'lineage.json').is_file()
+@pytest.mark.parametrize('name', ['lineage', 'lineage-map'])
+def test_source_named_lineage_does_not_collide_with_link_map(tmp_path, name):
+    folder = tmp_path / 'projects'
+    folder.mkdir()
+    (folder / f'{name}.json').write_text(json.dumps({'edits/song-v1': 'song'}), encoding='utf-8')
+    project.record_save(tmp_path, name, f'/music/{name}.mid', 'edits/lineage-v1', {})
+    assert project.history(tmp_path, 'edits/lineage-v1')['source'] == name
+    assert len(project.history(tmp_path, name)['versions']) == 1
+    assert project.source_of(tmp_path, 'edits/song-v1') == 'song'
+    assert (folder / '.lineage' / 'links.json').is_file()
+    assert (folder / f'{name}.json').is_file()
 
 
 def test_lineage_is_cycle_safe(tmp_path):
@@ -64,13 +71,10 @@ def test_record_save_restores_full_history_when_link_fails(tmp_path, monkeypatch
     for i in range(project.VERSION_CAP):
         project.record_save(tmp_path, 'song', '/music/song.mid', f'edits/v{i}', {})
     before = project.history(tmp_path, 'song')['versions']
-    original = project.link
-    monkeypatch.setattr(project, 'link', lambda *a, **k: (_ for _ in ()).throw(OSError('fail')))
-    try:
+    def fail_link(*args, **kwargs):
+        raise OSError('simulated unavailable lineage index')
+
+    monkeypatch.setattr(project, 'link', fail_link)
+    with pytest.raises(OSError, match='simulated'):
         project.record_save(tmp_path, 'song', '/music/song.mid', 'edits/failing', {})
-    except OSError:
-        pass
-    else:
-        raise AssertionError('expected link failure')
     assert project.history(tmp_path, 'song')['versions'] == before
-    monkeypatch.setattr(project, 'link', original)

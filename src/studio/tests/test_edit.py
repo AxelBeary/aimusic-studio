@@ -162,3 +162,18 @@ def test_source_is_untouched(sample, tmp_path):
     n = [x for t in doc['tracks'] for x in t['notes']][0]
     save_edited(sample, [{'id': n['id'], 'pitch': 99}], tmp_path / 'o.mid')
     assert sample.read_bytes() == before
+
+
+def test_moving_note_to_same_pitch_end_boundary(tmp_path):
+    from studio.collaboration import stage
+    from studio.edit import save_patch
+
+    source = build_midi(tmp_path / 'boundary.mid', [(60, 0, 100, 80), (60, 150, 100, 72)])
+    first = read_notes(source)['tracks'][0]['notes'][0]
+    patch = {'updates': [{'id': first['id'], 'start_tick': 250}]}
+    stage(source.read_bytes(), patch)
+    target = tmp_path / 'boundary-edited.mid'
+    save_patch(source, patch, target)
+    notes = read_notes(target)['tracks'][0]['notes']
+    assert [(n['start_tick'], n['duration_ticks'], n['velocity']) for n in notes] == [
+        (150, 100, 72), (250, 100, 80)]

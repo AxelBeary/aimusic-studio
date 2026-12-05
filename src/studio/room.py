@@ -36,6 +36,7 @@ DEFAULT_PORTS = tuple(range(8770, 8782))
 
 # ────────────────────────── transport ──────────────────────────
 def _alive(port: int, paths: Paths, timeout: float = 0.6, host: str = '127.0.0.1') -> bool:
+    host = '127.0.0.1' if host in ('', '0.0.0.0') else host
     try:
         with urllib.request.urlopen(f'http://{host}:{port}/api/health',
                                     timeout=timeout) as r:

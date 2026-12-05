@@ -51,32 +51,35 @@ def _flatten(track) -> list[list]:
     return out
 
 
-def _pack(flat: list[list]) -> mido.MidiTrack:
-    """Pack absolute events without creating boundary overlaps or moving zero notes."""
-    active_before = {}
-    active = set()
-    last_tick = None
-    for tick, msg in flat:
-        if tick != last_tick:
-            active_before[tick] = set(active)
-            last_tick = tick
-        if msg.type == 'note_on' and msg.velocity > 0:
-            active.add((msg.channel, msg.note))
-        elif _is_off(msg):
-            active.discard((msg.channel, msg.note))
+def _pack(flat: list[list], moved_ons: set[int], moved_offs: set[int], closing_offs: set[int]) -> mido.MidiTrack:
+    """Pack stable same-tick order, except where an edited note meets a note end."""
+    from itertools import groupby
 
-    def priority(i):
-        tick, msg = flat[i]
-        if _is_off(msg) and (msg.channel, msg.note) in active_before.get(tick, set()):
-            return 0
-        return 1
-
-    order = sorted(range(len(flat)), key=lambda i: (flat[i][0], priority(i), i))
     tr, prev = mido.MidiTrack(), 0
-    for i in order:
-        tick, msg = flat[i]
-        tr.append(msg.copy(time=max(0, tick - prev)))
-        prev = tick
+    for tick, events in groupby(sorted(flat, key=lambda pair: pair[0]), key=lambda pair: pair[0]):
+        bucket = [msg for _, msg in events]
+        # Only known positive-duration note endings participate. In particular,
+        # leave original zero-duration on/off pairs and unrelated events alone.
+        positions = {}
+        for i, msg in enumerate(bucket):
+            if _is_off(msg) or (msg.type == 'note_on' and msg.velocity > 0):
+                positions.setdefault((msg.channel, msg.note), []).append(i)
+        for indices in positions.values():
+            if len(indices) != 2:
+                continue
+            first, second = indices
+            on, off = bucket[first], bucket[second]
+            if (_is_off(off) and id(off) in closing_offs and not _is_off(on)
+                    and (id(on) in moved_ons or id(off) in moved_offs)):
+                # Leave the existing note ending and controller order intact.
+                bucket[first] = None
+                bucket[second] = (off, on)
+        for entry in bucket:
+            if entry is None:
+                continue
+            for msg in entry if isinstance(entry, tuple) else (entry,):
+                tr.append(msg.copy(time=tick - prev))
+                prev = tick
     return tr
 
 
@@ -301,6 +304,9 @@ def prepare_patch(source: bytes, patch: dict) -> tuple[bytes, dict]:
             index[f'{ti}:{on_idx}'] = (ti, on_idx, off_idx, st, end, pitch, vel)
         flat_by_track[ti] = _flatten(tr)
 
+    closing_offs = {id(flat_by_track[ti][off][1])
+                    for ti, _, off, start, end, _, _ in index.values()
+                    if off is not None and end > start}
     ids_to_check = [str(e['id']) for e in p['updates']] + list(p['deletes'])
     unknown = [i for i in ids_to_check if i not in index]
     if not unknown and ids_to_check:
@@ -327,7 +333,9 @@ def prepare_patch(source: bytes, patch: dict) -> tuple[bytes, dict]:
 
     # Note IDs are indices into the original event lists. Resolve all edits
     # using those indices before any operation that removes/reorders events.
-    edited_tracks = _apply_notes(p, index, flat_by_track)
+    moved_ons: set[int] = set()
+    moved_offs: set[int] = set()
+    edited_tracks = _apply_notes(p, index, flat_by_track, moved_ons, moved_offs, closing_offs)
 
     # --- track-level edits (rename / instrument / channel / mixer) ---
     touched: set[int] = set()
@@ -380,7 +388,7 @@ def prepare_patch(source: bytes, patch: dict) -> tuple[bytes, dict]:
     meta_count = _apply_meta_edits(p['meta_edits'], flat_by_track)
 
     # --- rebuild -----------------------------------------------------
-    mid.tracks = [tr if flat_by_track[ti] == _flatten(tr) else _pack(flat_by_track[ti])
+    mid.tracks = [tr if flat_by_track[ti] == _flatten(tr) else _pack(flat_by_track[ti], moved_ons, moved_offs, closing_offs)
                   for ti, tr in enumerate(mid.tracks)]
     buf = io.BytesIO()
     mid.save(file=buf)
@@ -404,7 +412,7 @@ def write_new_midi(out_path, raw: bytes, counts: dict) -> dict:
     return {'ok': True, 'path': str(out_path), 'bytes': len(raw), **counts}
 
 
-def _apply_notes(p, index, flat_by_track):
+def _apply_notes(p, index, flat_by_track, moved_ons, moved_offs, closing_offs):
     # --- deletes -----------------------------------------------------
     deleted = 0
     for nid in p['deletes']:
@@ -429,11 +437,20 @@ def _apply_notes(p, index, flat_by_track):
         new_vel = int(e.get('velocity', vel))
         m_on.note = max(0, min(127, new_pitch))
         m_on.velocity = max(1, min(127, new_vel))
-        flat[on_idx][0] = max(0, new_start)
+        if new_start != st or m_on.note != pitch:
+            moved_ons.add(id(m_on))
+        flat[on_idx][0] = new_start
         if off_idx is not None and flat[off_idx][1] is not None:
             m_off = flat[off_idx][1]
             m_off.note = m_on.note
-            flat[off_idx][0] = max(new_start + 1, new_start + max(1, new_dur))
+            new_end = new_start + max(0, new_dur)
+            flat[off_idx][0] = new_end
+            if new_end != end or m_on.note != pitch:
+                moved_offs.add(id(m_off))
+            if new_end > new_start:
+                closing_offs.add(id(m_off))
+            else:
+                closing_offs.discard(id(m_off))
         updated += 1
 
     # --- adds --------------------------------------------------------
@@ -447,35 +464,17 @@ def _apply_notes(p, index, flat_by_track):
         pitch = max(0, min(127, int(a['pitch'])))
         vel = max(1, min(127, int(a['velocity'])))
         flat = flat_by_track[ti]
-        _insert_event(flat, [st, mido.Message('note_on', channel=ch, note=pitch,
-                                              velocity=vel, time=0)], is_off=False)
-        _insert_event(flat, [st + dur, mido.Message('note_off', channel=ch, note=pitch,
-                                                    velocity=0, time=0)], is_off=True)
+        on = mido.Message('note_on', channel=ch, note=pitch, velocity=vel, time=0)
+        off = mido.Message('note_off', channel=ch, note=pitch, velocity=0, time=0)
+        moved_ons.add(id(on))
+        moved_offs.add(id(off))
+        closing_offs.add(id(off))
+        flat.extend(([st, on], [st + dur, off]))
         added += 1
 
     for ti, flat in flat_by_track.items():
         flat_by_track[ti] = [pair for pair in flat if pair[1] is not None]
     return {'updated': updated, 'added': added, 'deleted': deleted}
-
-
-def _insert_event(flat, pair, *, is_off):
-    tick, msg = pair
-    at = len(flat)
-    for i, (when, current) in enumerate(flat):
-        if when > tick:
-            at = i
-            break
-        if current is None:
-            continue
-        if when == tick and current.type == 'end_of_track':
-            at = i
-            break
-        if when == tick and is_off and current.type == 'note_on' and current.velocity > 0:
-            at = i
-            break
-        if when == tick and not is_off:
-            at = i + 1
-    flat.insert(at, pair)
 
 
 def _dominant_channel(flat: list[list]) -> int:

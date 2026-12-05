@@ -6,7 +6,7 @@ which tracks are muted. We cannot change the source .mid, so we keep that state
 next to it as JSON under <data>/projects/:
 
     <data>/projects/<source>.json
-    <data>/projects/lineage.json     # saved-copy id -> root source id
+    <data>/projects/.lineage/links.json  # saved-copy id -> root source id
 
 Nothing here is authoritative for the music itself; delete the directory and
 you lose history/mix settings, not a single note.
@@ -72,22 +72,16 @@ def record_save(data_dir, source_id: str, source_path: str, piece_id: str,
             'counts': counts,
         })
         doc['versions'] = doc['versions'][-VERSION_CAP:]
-    history_path = _path(data_dir, root)
-    links_path = _lineage_path(data_dir)
-    old_history = history_path.read_bytes() if history_path.exists() else None
-    old_links = links_path.read_bytes() if links_path.exists() else None
+    # Publish lineage first: a lineage write failure must not trim existing
+    # history. This also migrates legacy maps before overwriting a colliding
+    # legacy filename (lineage.mid or lineage-map.mid).
+    previous_links = _lineage(data_dir)
+    link(data_dir, piece_id, root)
     try:
-        _write(history_path, doc)
-        link(data_dir, piece_id, root)
-    except Exception:
-        if old_history is None:
-            history_path.unlink(missing_ok=True)
-        else:
-            history_path.write_bytes(old_history)
-        if old_links is None:
-            links_path.unlink(missing_ok=True)
-        else:
-            links_path.write_bytes(old_links)
+        _write(_path(data_dir, root), doc)
+    except OSError:
+        if piece_id != root:
+            _write(_lineage_path(data_dir), previous_links)
         raise
     return doc
 
@@ -119,22 +113,22 @@ def _lineage_path(data_dir) -> Path:
 
 
 def _lineage(data_dir) -> dict:
-    path = _lineage_path(data_dir)
-    if not path.exists():
-        # Read pre-v0.6 maps once; new links live in a dedicated directory so
-        # no source/project name can collide with the index.
-        path = _dir(data_dir) / 'lineage-map.json'
-    if not path.exists():
-        path = _dir(data_dir) / 'lineage.json'
-    try:
-        doc = json.loads(path.read_text(encoding='utf-8'))
-        if not isinstance(doc, dict):
+    def read(path):
+        try:
+            doc = json.loads(path.read_text(encoding='utf-8'))
+        except (FileNotFoundError, ValueError):
             return {}
-        return {str(k): str(v) for k, v in doc.items()
-                if isinstance(v, str) and '/' in str(k)
-                and str(k).split('/', 1)[0] in ('edits', 'imports')}
-    except (OSError, ValueError):
-        return {}
+        return doc if isinstance(doc, dict) else {}
+
+    path = _lineage_path(data_dir)
+    if path.exists():
+        return read(path)
+    # The legacy flat filenames could also be used by project documents.
+    links = {}
+    for name in ('lineage.json', 'lineage-map.json'):
+        links.update({k: v for k, v in read(path.parent.parent / name).items()
+                      if k.startswith(('edits/', 'imports/')) and isinstance(v, str)})
+    return links
 
 
 def link(data_dir, piece_id: str, source_id: str) -> None:
