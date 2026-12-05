@@ -6,6 +6,7 @@ so a regression in routing or JSON shape fails here before it reaches the UI.
 import json
 import sys
 import threading
+from concurrent.futures import ThreadPoolExecutor
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -150,6 +151,42 @@ def test_patch_conflict_returns_409(base):
     })
     assert st == 409 and res['error'] == 'conflict'
     assert res['current_rev']
+
+
+def test_concurrent_saves_keep_distinct_versions(base):
+    url, _ = base
+    doc = get(url, '/api/piece/song')
+    requests = [{
+        'piece': 'song', 'base': doc['rev'],
+        'patch': {'adds': [{'track': 1, 'start_tick': 1920 + i * 480,
+                            'duration_ticks': 240, 'pitch': 72 + i,
+                            'velocity': 80}]},
+    } for i in range(2)]
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(lambda body: post(url, '/api/patch', body), requests))
+
+    assert [status for status, _ in results] == [200, 200]
+    saved = [res for _, res in results]
+    assert saved[0]['path'] != saved[1]['path']
+    assert all(Path(res['path']).is_file() for res in saved)
+    history = get(url, '/api/history?id=song')
+    assert {v['piece_id'] for v in history['versions']} >= {
+        res['piece_id'] for res in saved}
+
+
+def test_out_dir_prefix_sibling_is_rejected(base):
+    url, _ = base
+    root = Path(get(url, '/api/health')['root'])
+    sibling = root.with_name(root.name + '-outside')
+    st, res = post(url, '/api/patch', {
+        'piece': 'song',
+        'patch': {'adds': [{'track': 1, 'start_tick': 1920,
+                            'duration_ticks': 240, 'pitch': 72, 'velocity': 80}]},
+        'base': get(url, '/api/piece/song')['rev'],
+        'out': {'dir': str(sibling)},
+    })
+    assert st == 400 and 'inside the music root' in res['detail']
+    assert not sibling.exists()
 
 
 def test_key_and_chord_endpoints(base):

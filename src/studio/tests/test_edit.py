@@ -42,6 +42,72 @@ def sample(tmp_path):
     return build_midi(tmp_path / 'in.mid', notes)
 
 
+def test_same_tick_program_change_precedes_added_note(sample, tmp_path):
+    from studio.edit import save_patch
+    source = tmp_path / 'program.mid'
+    mid = mido.MidiFile(ticks_per_beat=480)
+    mid.add_track('Silent')
+    mid.save(source)
+    out = tmp_path / 'program-edited.mid'
+    save_patch(source, {
+        'adds': [{'track': 0, 'start_tick': 0, 'duration_ticks': 120,
+                  'pitch': 60, 'velocity': 90}],
+        'track_edits': [{'index': 0, 'program': 40}],
+    }, out)
+    events = list(mido.MidiFile(out).tracks[0])
+    program_index = next(i for i, e in enumerate(events) if e.type == 'program_change')
+    note_index = next(i for i, e in enumerate(events)
+                      if e.type == 'note_on' and e.velocity > 0)
+    assert program_index < note_index
+
+
+def test_new_program_respects_bank_select_order(tmp_path):
+    from studio.edit import save_patch
+    source = tmp_path / 'bank.mid'
+    mid = mido.MidiFile(ticks_per_beat=480)
+    tr = mid.add_track('Banked')
+    tr.extend([
+        mido.Message('control_change', channel=0, control=0, value=1, time=0),
+        mido.Message('control_change', channel=0, control=32, value=2, time=0),
+    ])
+    mid.save(source)
+    out = tmp_path / 'bank-edited.mid'
+    save_patch(source, {
+        'adds': [{'track': 0, 'start_tick': 0, 'duration_ticks': 120,
+                  'pitch': 60, 'velocity': 90}],
+        'track_edits': [{'index': 0, 'program': 40}],
+    }, out)
+    events = list(mido.MidiFile(out).tracks[0])
+    types = [e.type for e in events]
+    assert types.index('control_change') < types.index('program_change') < types.index('note_on')
+
+
+def test_zero_length_source_note_order_survives_edit(tmp_path):
+    from studio.edit import save_patch
+    source = tmp_path / 'zero.mid'
+    mid = mido.MidiFile(ticks_per_beat=480)
+    tr = mid.add_track('Zero')
+    tr.extend([
+        mido.Message('note_on', note=60, velocity=80, time=0),
+        mido.Message('note_off', note=60, velocity=0, time=0),
+        mido.Message('note_on', note=64, velocity=80, time=120),
+        mido.Message('note_off', note=64, velocity=0, time=120),
+    ])
+    mid.save(source)
+    doc = read_notes(source)
+    target = next(n for t in doc['tracks'] for n in t['notes'] if n['pitch'] == 64)
+    out = tmp_path / 'zero-edited.mid'
+    save_patch(source, {'updates': [{'id': target['id'], 'velocity': 100}]}, out)
+    messages = [m for m in mido.MidiFile(out).tracks[0] if m.type in ('note_on', 'note_off')]
+    assert [(m.type, m.note) for m in messages[:2]] == [('note_on', 60), ('note_off', 60)]
+    after = [n for t in read_notes(out)['tracks'] for n in t['notes']]
+    assert len(after) == 2
+    zero = next(n for n in after if n['pitch'] == 60)
+    edited = next(n for n in after if n['pitch'] == 64)
+    assert zero['duration_ticks'] == 0
+    assert edited['duration_ticks'] == 120 and edited['velocity'] == 100
+
+
 def test_read_notes_ids_are_unique(sample):
     doc = read_notes(sample)
     ids = [n['id'] for t in doc['tracks'] for n in t['notes']]

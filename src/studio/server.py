@@ -9,20 +9,27 @@ Design:
 """
 from __future__ import annotations
 
+import hashlib
+import io
 import json
 import mimetypes
 import re
 import threading
 import time
 import urllib.parse
+from uuid import uuid4
+
+import mido
 from collections import OrderedDict
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+from . import __version__
 from . import (align, instruments, library, midi, notation, ops,
                  peaks as peaksmod, project, theory)
+from .collaboration import MAX_FINISHED, MAX_MIDI_BYTES, MAX_PENDING, Proposal, stage
 from .config import Paths
-from .edit import save_patch
+from .edit import prepare_patch, write_new_midi
 from .render import (apply_mix, filter_tracks, render as render_preview,
                     render_stems, trim_wav)
 
@@ -36,7 +43,8 @@ def _safe(name: str) -> str:
 
 
 def _stamp() -> str:
-    return time.strftime('%Y%m%d-%H%M%S')
+    # Distinguish multiple saves/imports in the same wall-clock second.
+    return time.strftime('%Y%m%d-%H%M%S') + '-' + uuid4().hex[:12]
 
 
 class ConflictError(RuntimeError):
@@ -133,6 +141,12 @@ class App:
         self.pending: list[dict] = []
         self.pending_seq = 0
         self._offset_lock = threading.Lock()
+        # Serialize save-as → lineage/history publication.
+        # ThreadingHTTPServer could otherwise race sidecar read/modify/write.
+        self._save_lock = threading.Lock()
+        self.proposals: dict[str, Proposal] = {}
+        self._source_hashes: dict[str, str] = {}
+        self._cache_revs: dict[str, str] = {}
         self._offsets = align.load_offsets(self.paths.data)
         self.rev = 0                    # bumped on every write / registration
         self.scan_session()
@@ -143,7 +157,8 @@ class App:
         for folder, group in ((self.paths.edits, 'edits'), (self.paths.imports, 'imports')):
             if not folder.exists():
                 continue
-            for f in sorted(folder.glob('*.mid')):
+            for f in sorted(f for f in folder.iterdir()
+                            if f.is_file() and f.suffix.lower() in library.MIDI_EXT):
                 pid = f'{group}/{f.stem}'
                 root = project.source_of(self.paths.data, pid)
                 src = self.by_id.get(root)
@@ -174,16 +189,20 @@ class App:
         return self.paths.cache / f'{_safe(pid)}.v{CACHE_SCHEMA}.json'
 
     def load(self, pid: str) -> dict:
-        if pid in self.cache:
-            self.cache.move_to_end(pid)
-            return self.cache[pid]
         p = self.by_id.get(pid)
         if not p:
             raise KeyError(pid)
-        jp = self._cache_file(pid)
-        if not jp.exists() or jp.stat().st_mtime < p.midi.stat().st_mtime:
-            midi.convert([str(p.midi)], str(jp))
-        doc = json.loads(jp.read_text(encoding='utf-8'))
+        source = p.midi.read_bytes()
+        source_hash = hashlib.sha256(source).hexdigest()
+        source_rev = file_rev(p.midi)
+        cached_doc = self.cache.get(pid)
+        if (cached_doc and self._source_hashes.get(pid) == source_hash
+                and self._cache_revs.get(pid) == source_rev):
+            self.cache.move_to_end(pid)
+            return cached_doc
+        # Parse the exact bytes whose digest is returned to note-reading clients;
+        # do not combine an older JSON cache with a newer file revision.
+        doc = midi.document(mido.MidiFile(file=io.BytesIO(source)))
         cached = as_record(self.get_offset(pid, compute=False))
         # Only an offset a human approved (or that was confident enough) may
         # move the playhead; a low-confidence guess stays advisory.
@@ -195,15 +214,21 @@ class App:
                     'has_audio': p.audio is not None,
                     'wav': f'/audio/{urllib.parse.quote(pid)}' if p.audio else None,
                     'offset': float(cached.get('offset') or 0.0) if trusted else 0.0,
-                    'rev': file_rev(p.midi),
+                    'rev': source_rev, 'proposal_rev': source_hash,
                     'settings': hist.get('settings') or {}})
         self.cache[pid] = doc
+        self._source_hashes[pid] = source_hash
+        self._cache_revs[pid] = source_rev
         if len(self.cache) > self.cache_max:
-            self.cache.popitem(last=False)
+            evicted, _ = self.cache.popitem(last=False)
+            self._source_hashes.pop(evicted, None)
+            self._cache_revs.pop(evicted, None)
         return doc
 
     def invalidate(self, pid: str):
         self.cache.pop(pid, None)
+        self._source_hashes.pop(pid, None)
+        self._cache_revs.pop(pid, None)
         f = self._cache_file(pid)
         try:
             f.unlink(missing_ok=True)
@@ -248,15 +273,24 @@ class App:
         p = self.by_id.get(pid)
         if not p:
             raise KeyError(pid)
-        if base and base != file_rev(p.midi):
-            raise ConflictError(f'{p.id} changed on disk since it was loaded '
-                                f'(expected {base}, now {file_rev(p.midi)})')
+        with self._save_lock:
+            return self._apply_patch_locked(pid, p, patch, out_dir=out_dir,
+                                            out_name=out_name, base=base)
+
+    def _apply_patch_locked(self, pid: str, p: library.Piece, patch: dict, *,
+                            out_dir: str | None, out_name: str | None,
+                            base: str | None) -> dict:
+        rev = file_rev(p.midi)
+        source = p.midi.read_bytes()
+        if base and (file_rev(p.midi) != rev
+                     or base not in (rev, hashlib.sha256(source).hexdigest())):
+            raise ConflictError(f'{p.id} changed on disk since it was loaded')
         target_dir = self.paths.edits
         if out_dir:
             cand = (Path(out_dir) if Path(out_dir).is_absolute()
                     else self.paths.root / out_dir).resolve()
             root = self.paths.root.resolve()
-            if not str(cand).startswith(str(root)) and cand != self.paths.root.resolve():
+            if cand != root and not cand.is_relative_to(root):
                 raise ValueError('out_dir must be inside the music root')
             target_dir = cand
         root = project.source_of(self.paths.data, p.id)
@@ -264,25 +298,123 @@ class App:
         base_title = root_piece.title if root_piece else p.title
         name = _safe(out_name or f'{base_title}--edited-{_stamp()}') + '.mid'
         target = target_dir / name
-        res = save_patch(p.midi, patch, target)
-        newp = self.register(target, group='edits', audio=p.audio)
-        project.record_save(self.paths.data, root, str(p.midi), newp.id, {
+        if f'edits/{target.stem}' in self.by_id:
+            raise ConflictError('a saved version already has that name')
+        raw, counts = prepare_patch(source, patch)
+        res = write_new_midi(target, raw, counts)
+        try:
+            result = self._publish_version(p, root, target, res)
+        except OSError:
+            project.rollback_save(self.paths.data, root, f'edits/{target.stem}')
+            target.unlink(missing_ok=True)
+            raise
+        self.pending = []
+        return result
+
+    def _publish_version(self, p, root, target, res):
+        pid = f'edits/{target.stem}'
+        project.record_save(self.paths.data, root, str(p.midi), pid, {
             'updated': res.get('updated', 0), 'added': res.get('added', 0),
             'deleted': res.get('deleted', 0),
             'cc_tracks': res.get('cc_tracks', 0),
             'meta_events': res.get('meta_events', 0),
         })
+        newp = self.register(target, group='edits', audio=p.audio)
         res.update({'piece_id': newp.id, 'title': newp.title,
                     'source': str(p.midi), 'source_untouched': True,
                     'source_rev': file_rev(p.midi), 'root_piece': root})
-        self.pending = []
-        self.rev += 1
         return res
+
+    @staticmethod
+    def _proposal_source(path, base):
+        try:
+            with path.open('rb') as f:
+                source = f.read(MAX_MIDI_BYTES + 1)
+        except FileNotFoundError as e:
+            raise ConflictError('source MIDI is no longer available') from e
+        if len(source) > MAX_MIDI_BYTES:
+            raise ValueError('source MIDI is too large for proposal preview')
+        if not isinstance(base, str) or hashlib.sha256(source).hexdigest() != base:
+            raise ConflictError('source MIDI changed; read it again before proposing')
+        return source
+
+    def propose(self, pid, base, summary, patch):
+        if not isinstance(base, str) or not base:
+            raise ValueError('base revision is required')
+        if not isinstance(summary, str) or not 1 <= len(summary.strip()) <= 500:
+            raise ValueError('summary must be 1–500 characters')
+        with self._save_lock:
+            if sum(p.info['status'] == 'pending' for p in self.proposals.values()) >= MAX_PENDING:
+                raise ConflictError('proposal queue is full; review a pending proposal first')
+            p = self.by_id[pid]
+            source = self._proposal_source(p.midi, base)
+            raw, counts, preview = stage(source, patch)
+            uid = uuid4().hex
+            info = {'id': uid, 'piece': pid, 'title': p.title, 'base': base,
+                    'summary': summary.strip(), 'status': 'pending',
+                    'counts': counts, 'preview': preview}
+            self.proposals[uid] = Proposal(info, hashlib.sha256(source).hexdigest(), raw)
+            return info.copy()
+
+    def proposal_list(self, uid=None):
+        with self._save_lock:
+            if uid is not None:
+                return {'proposal': self.proposals[uid].info.copy()}
+            return {'proposals': [{k: v for k, v in p.info.items() if k != 'preview'}
+                                  for p in reversed(list(self.proposals.values()))]}
+
+    def decide(self, uid, decision):
+        if decision not in ('accept', 'reject'):
+            raise ValueError('decision must be accept or reject')
+        status = 'accepted' if decision == 'accept' else 'rejected'
+        with self._save_lock:
+            proposal = self.proposals[uid]
+            info = proposal.info
+            if info['status'] == status:
+                return info.copy()
+            if info['status'] != 'pending':
+                raise ConflictError('this proposal has already been decided')
+            p = self.by_id[info['piece']]
+            target = self.paths.edits / f'{_safe(p.title)[:40]}--ai-{uid}.mid'
+            piece_id = f'edits/{target.stem}'
+            if decision == 'accept':
+                source = self._proposal_source(p.midi, info['base'])
+                if hashlib.sha256(source).hexdigest() != proposal.source_hash:
+                    raise ConflictError('source MIDI changed since the preview; ask for a new proposal')
+                root = project.source_of(self.paths.data, p.id)
+                if target.exists():
+                    if target.read_bytes() != proposal.raw:
+                        raise ConflictError('an unexpected file already occupies this proposal version')
+                    res = {'ok': True, 'path': str(target), 'bytes': len(proposal.raw),
+                           **info['counts']}
+                else:
+                    res = write_new_midi(target, proposal.raw, info['counts'])
+                try:
+                    res = self._publish_version(p, root, target, res)
+                except OSError:
+                    # Keep the file until sidecars are rolled back so a retry
+                    # can finish cleanup if the metadata filesystem is failing.
+                    project.rollback_save(self.paths.data, root, piece_id)
+                    target.unlink(missing_ok=True)
+                    raise
+                info['piece_id'] = res['piece_id']
+            elif target.exists():
+                if target.read_bytes() != proposal.raw:
+                    raise ConflictError('cannot reject: unexpected data exists at this proposal path')
+                root = project.source_of(self.paths.data, p.id)
+                project.rollback_save(self.paths.data, root, piece_id)
+                target.unlink()
+            info['status'] = status
+            proposal.raw = b''
+            finished = [k for k, v in self.proposals.items() if v.info['status'] != 'pending']
+            if len(finished) > MAX_FINISHED:
+                del self.proposals[next(k for k in finished if k != uid)]
+            return info.copy()
 
 
 def make_handler(app: App):
     class H(BaseHTTPRequestHandler):
-        server_version = 'aimusic-studio/0.5'
+        server_version = f'aimusic-studio/{__version__}'
 
         def log_message(self, fmt, *args):
             s = self.path
@@ -358,9 +490,17 @@ def make_handler(app: App):
             if path.startswith('/web/'):
                 return self._file(WEB / path[5:])
 
+            if path == '/api/proposals':
+                try:
+                    return self._json({'ok': True, **app.proposal_list(self._qs('id'))})
+                except KeyError:
+                    return self._json({'error': 'unknown proposal'}, 404)
+
             if path == '/api/health':
                 return self._json({'ok': True, 'pieces': len(app.pieces),
                                    'root': str(app.paths.root),
+                                   'data': str(app.paths.data.resolve()),
+                                   'studio': True,
                                    'version': CACHE_SCHEMA,
                                    'preview': app.paths.soundfont is not None
                                               and app.paths.fluidsynth is not None,
@@ -601,6 +741,32 @@ def make_handler(app: App):
             except Exception:
                 return self._json({'error': 'bad json'}, 400)
 
+            if u.path in ('/api/proposals', '/api/proposals/decision'):
+                if not isinstance(data, dict):
+                    return self._json({'error': 'request must be an object'}, 400)
+                if u.path.endswith('/decision') and (
+                    self.headers.get('Origin') not in {
+                        f'http://127.0.0.1:{self.server.server_port}',
+                        f'http://localhost:{self.server.server_port}',
+                    } or self.headers.get_content_type() != 'application/json'
+                ):
+                    return self._json({'error': 'open the local Studio page to review'}, 403)
+                try:
+                    if u.path == '/api/proposals':
+                        result = app.propose(str(data.get('piece') or ''), data.get('base'),
+                                             data.get('summary'), data.get('patch'))
+                        return self._json({'ok': True, 'proposal': result}, 201)
+                    result = app.decide(str(data.get('id') or ''), data.get('decision'))
+                    return self._json({'ok': True, 'proposal': result})
+                except KeyError:
+                    return self._json({'error': 'unknown piece or proposal'}, 404)
+                except ConflictError as exc:
+                    return self._json({'error': 'conflict', 'detail': str(exc)}, 409)
+                except (ValueError, TypeError, EOFError, OverflowError) as exc:
+                    return self._json({'error': 'proposal rejected', 'detail': str(exc)}, 400)
+                except OSError:
+                    return self._json({'error': 'could not read or save MIDI'}, 500)
+
             if u.path == '/api/say':
                 text = str(data.get('text') or '').strip()
                 if not text:
@@ -633,7 +799,7 @@ def make_handler(app: App):
                                           base=data.get('base') or None)
                 except KeyError:
                     return self._json({'error': 'unknown piece'}, 404)
-                except ConflictError as e:
+                except (ConflictError, FileExistsError) as e:
                     return self._json({
                         'error': 'conflict',
                         'detail': str(e),
@@ -751,9 +917,10 @@ def make_handler(app: App):
                 if not pid:
                     return self._json({'error': 'missing id'}, 400)
                 if 'settings' in data:
-                    root = project.source_of(app.paths.data, pid)
-                    doc = project.save_settings(app.paths.data, root,
-                                                data.get('settings') or {})
+                    with app._save_lock:
+                        root = project.source_of(app.paths.data, pid)
+                        doc = project.save_settings(app.paths.data, root,
+                                                    data.get('settings') or {})
                     return self._json({'ok': True, 'source': root,
                                        'settings': doc.get('settings') or {}})
                 return self._json(visible_history(app, pid))

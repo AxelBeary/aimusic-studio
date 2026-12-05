@@ -29,7 +29,9 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -116,19 +118,58 @@ def cmd_open(args):
 
 
 def cmd_serve(args):
-    from . import server
+    from . import room, server
     paths, pieces = _pieces(args)
-    srv = server.serve(paths, pieces, host=args.host, port=args.port)
-    port = srv.server_address[1]
+
+    def start_and_register():
+        srv = server.serve(paths, pieces, host=args.host, port=args.port)
+        port = srv.server_address[1]
+        room.Client(port, paths).write_state({'port': port, 'pid': os.getpid(),
+                                              'opened_at': time.time()})
+        return srv, port
+
+    locked_by_parent = os.environ.get('AIMUSIC_STARTUP_LOCK_HELD') == '1'
+    if locked_by_parent:
+        srv, port = start_and_register()
+        print(f'http://{args.host}:{port}/')
+        print(f'  root: {paths.root}')
+        print(f'  {len(pieces)} piece(s)')
+        try:
+            srv.serve_forever()
+        except KeyboardInterrupt:
+            print('\nstopped')
+        return 0
+
+    # Keep the inter-process lock until the HTTP health endpoint answers. A
+    # second manual serve cannot bind/register a separate in-memory room in the
+    # small window between socket bind and serve_forever().
+    with room._startup_lock(paths):
+        existing = room.find_port(paths)
+        if existing is not None:
+            print(f'Studio already running for this library: http://127.0.0.1:{existing}/')
+            return 0
+        srv, port = start_and_register()
+        thread = threading.Thread(target=srv.serve_forever,
+                                  name='studio-http', daemon=True)
+        thread.start()
+        deadline = time.monotonic() + 20
+        while time.monotonic() < deadline and not room._alive(port, paths):
+            time.sleep(0.05)
+        if not room._alive(port, paths):
+            srv.shutdown()
+            thread.join(timeout=3)
+            raise SystemExit(f'Studio health check failed on port {port}')
+
     print(f'http://{args.host}:{port}/')
     print(f'  root: {paths.root}')
     print(f'  {len(pieces)} piece(s)')
     try:
-        srv.serve_forever()
+        thread.join()
     except KeyboardInterrupt:
+        srv.shutdown()
+        thread.join(timeout=3)
         print('\nstopped')
     return 0
-
 
 def _client(args):
     from . import room
@@ -367,6 +408,7 @@ def cmd_offset(args):
 
 def cmd_mcp(args):
     from . import mcp_server
+    mcp_server._ENGINE = _engine(args)
     return mcp_server.main()
 
 

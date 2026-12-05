@@ -251,7 +251,11 @@ def _track_info(tr, ti, t2s, tpb):
 
 def build(midi_path, warnings_sink=None) -> dict:
     """Parse one MIDI file into the browser document. Pure: no output file."""
-    mid = mido.MidiFile(str(midi_path))
+    return document(mido.MidiFile(str(midi_path)))
+
+
+def document(mid: mido.MidiFile) -> dict:
+    """Build the browser document from a parsed source or staged score."""
     warnings: list[str] = []
     if mid.type == 2:
         return {'duration': 0.0, 'tpb': mid.ticks_per_beat, 'type': 2,

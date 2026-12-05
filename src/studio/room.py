@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import json
 import os
+import contextlib
 import subprocess
 import sys
 import time
@@ -34,11 +35,14 @@ DEFAULT_PORTS = tuple(range(8770, 8782))
 
 
 # ────────────────────────── transport ──────────────────────────
-def _alive(port: int, timeout: float = 0.6) -> bool:
+def _alive(port: int, paths: Paths, timeout: float = 0.6) -> bool:
     try:
         with urllib.request.urlopen(f'http://127.0.0.1:{port}/api/health',
                                     timeout=timeout) as r:
-            return r.status == 200
+            health = json.load(r)
+            return (health.get('studio') is True
+                    and Path(health['root']).resolve() == paths.root.resolve()
+                    and Path(health['data']).resolve() == paths.data.resolve())
     except Exception:
         return False
 
@@ -107,37 +111,70 @@ def find_port(paths: Paths, ports=DEFAULT_PORTS) -> int | None:
     except Exception:
         pass
     p = st.get('port')
-    if p and _alive(int(p)):
-        return int(p)
+    if isinstance(p, int) and _alive(p, paths):
+        return p
     for port in ports:
-        if _alive(port):
+        if _alive(port, paths):
             return port
     return None
 
 
-def ensure_server(paths: Paths, host='127.0.0.1', ports=DEFAULT_PORTS) -> tuple[Client, bool]:
-    """Return (client, freshly_started). Starts a detached server if needed."""
-    port = find_port(paths, ports)
-    if port:
-        return Client(port, paths), False
+@contextlib.contextmanager
+def _startup_lock(paths: Paths):
+    """Serialize server discovery and launch across processes for this library."""
+    paths.data.mkdir(parents=True, exist_ok=True)
+    with (paths.data / 'room_startup.lock').open('a+b') as handle:
+        if os.name == 'nt':
+            import msvcrt
+            handle.seek(0)
+            if not handle.read(1):
+                handle.seek(0)
+                handle.write(b'0')
+                handle.flush()
+            handle.seek(0)
+            msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK, 1)
+            try:
+                yield
+            finally:
+                handle.seek(0)
+                msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
 
-    creationflags = 0
-    if os.name == 'nt':
-        creationflags = 0x00000008 | 0x00000200   # DETACHED_PROCESS | NEW_PROCESS_GROUP
-    cmd = [sys.executable, '-m', 'studio.cli', 'serve',
-           '--root', str(paths.root), '--port', str(ports[0])]
-    proc = subprocess.Popen(cmd, cwd=str(paths.root), creationflags=creationflags,
-                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                            stdin=subprocess.DEVNULL)
-    for _ in range(80):
-        time.sleep(0.25)
-        p = find_port(paths, ports)
-        if p:
-            c = Client(p, paths)
-            c.write_state({'port': p, 'pid': proc.pid, 'opened_at': time.time()})
-            return c, True
-    raise SystemExit('server did not come up; check that no other process holds '
-                     f'ports {ports[0]}-{ports[-1]}')
+
+def ensure_server(paths: Paths, host='127.0.0.1', ports=DEFAULT_PORTS) -> tuple[Client, bool]:
+    """Return (client, freshly_started), coordinating process-wide startup."""
+    with _startup_lock(paths):
+        port = find_port(paths, ports)
+        if port:
+            return Client(port, paths), False
+
+        creationflags = 0
+        if os.name == 'nt':
+            creationflags = 0x00000008 | 0x00000200   # DETACHED_PROCESS | NEW_PROCESS_GROUP
+        cmd = [sys.executable, '-m', 'studio.cli', 'serve',
+               '--root', str(paths.root), '--port', str(ports[0])]
+        env = {**os.environ, 'AIMUSIC_DATA': str(paths.data.resolve()),
+               'AIMUSIC_STARTUP_LOCK_HELD': '1'}
+        package_parent = str(Path(__file__).resolve().parents[1])
+        env['PYTHONPATH'] = os.pathsep.join(filter(None, (package_parent, env.get('PYTHONPATH'))))
+        proc = subprocess.Popen(cmd, cwd=str(paths.root), creationflags=creationflags, env=env,
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                stdin=subprocess.DEVNULL)
+        for _ in range(80):
+            time.sleep(0.25)
+            p = find_port(paths, ports)
+            if p:
+                c = Client(p, paths)
+                c.write_state({'port': p, 'pid': proc.pid, 'opened_at': time.time()})
+                return c, True
+        raise SystemExit('server did not come up; check that no other process holds '
+                         f'ports {ports[0]}-{ports[-1]}')
 
 
 def open_window(paths: Paths, *, say: str | None = None,

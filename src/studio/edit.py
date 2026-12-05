@@ -28,6 +28,7 @@ the human just made.
 """
 from __future__ import annotations
 
+import io
 import json
 import time
 from pathlib import Path
@@ -52,8 +53,7 @@ def _flatten(track) -> list[list]:
 
 def _pack(flat: list[list]) -> mido.MidiTrack:
     """Absolute ticks -> deltas, note_offs ordered before note_ons at the same tick."""
-    order = sorted(range(len(flat)),
-                   key=lambda i: (flat[i][0], 0 if _is_off(flat[i][1]) else 1, i))
+    order = sorted(range(len(flat)), key=lambda i: (flat[i][0], i))
     tr, prev = mido.MidiTrack(), 0
     for i in order:
         tick, msg = flat[i]
@@ -67,6 +67,26 @@ def _note_rec(ti: int, idx: int, track_name: str, channel: int, pitch: int,
     return {'id': f'{ti}:{idx}', 'track_index': ti, 'track_name': track_name,
             'channel': channel, 'pitch': pitch, 'start_tick': start,
             'duration_ticks': end - start, 'velocity': velocity}
+
+
+def _overlapping_note_ids(mid):
+    ambiguous = set()
+    for ti, track in enumerate(mid.tracks):
+        tick, active = 0, {}
+        for mi, msg in enumerate(track):
+            tick += msg.time
+            if msg.type == 'note_on' and msg.velocity > 0:
+                key = (msg.channel, msg.note)
+                previous = active.setdefault(key, [])
+                if previous:
+                    ambiguous.update(f'{ti}:{idx}' for idx in previous)
+                    ambiguous.add(f'{ti}:{mi}')
+                previous.append(mi)
+            elif _is_off(msg):
+                key = (msg.channel, msg.note)
+                if active.get(key):
+                    active[key].pop()
+    return ambiguous
 
 
 def _scan(track, ti: int):
@@ -244,10 +264,14 @@ def save_patch(src, patch, out_path) -> dict:
     The source is never opened for writing. On any validation error nothing is
     written — a half-saved file would silently lose the human's edits.
     """
-    src = Path(src)
-    out_path = Path(out_path)
+    raw, counts = prepare_patch(Path(src).read_bytes(), patch)
+    return write_new_midi(out_path, raw, counts)
+
+
+def prepare_patch(source: bytes, patch: dict) -> tuple[bytes, dict]:
+    """Validate and serialize without opening any output path."""
     p = _normalize_patch(patch)
-    mid = mido.MidiFile(str(src))
+    mid = mido.MidiFile(file=io.BytesIO(source))
     n_tracks = len(mid.tracks)
 
     # --- index every note in the file -------------------------------
@@ -261,6 +285,20 @@ def save_patch(src, patch, out_path) -> dict:
 
     ids_to_check = [str(e['id']) for e in p['updates']] + list(p['deletes'])
     unknown = [i for i in ids_to_check if i not in index]
+    if not unknown and ids_to_check:
+        # Refuse IDs where the browser parser and writer pair overlapping
+        # same-pitch note events differently, including the later note whose
+        # individual start/end happens to match both parsers.
+        from . import midi as midi_parser
+        parsed = midi_parser.document(mid)
+        expected = {n[4]: (n[5], n[5] + n[6])
+                    for t in parsed['tracks'] for n in t['notes']}
+        overlap_ids = _overlapping_note_ids(mid)
+        ambiguous = [nid for nid in ids_to_check
+                     if nid in overlap_ids or nid not in expected
+                     or expected[nid] != (index[nid][3], index[nid][4])]
+        if ambiguous:
+            raise ValueError(f'{len(ambiguous)} note id(s) overlap ambiguously; refusing to alter them')
     if unknown:
         raise ValueError(f'{len(unknown)} note id(s) not in this MIDI '
                          f'(e.g., {", ".join(unknown[:5])}); refusing to save a partial file')
@@ -268,6 +306,10 @@ def save_patch(src, patch, out_path) -> dict:
         ti = int(a['track'])
         if not (0 <= ti < n_tracks):
             raise ValueError(f'add: track index {ti} out of range (0..{n_tracks - 1})')
+
+    # Note IDs are indices into the original event lists. Resolve all edits
+    # using those indices before any operation that removes/reorders events.
+    edited_tracks = _apply_notes(p, index, flat_by_track)
 
     # --- track-level edits (rename / instrument / channel / mixer) ---
     touched: set[int] = set()
@@ -296,8 +338,12 @@ def save_patch(src, patch, out_path) -> dict:
                     pair[1].program = prog
                     break
             else:
-                flat.append([0, mido.Message('program_change', channel=ch,
-                                             program=prog, time=0)])
+                program = [0, mido.Message('program_change', channel=ch,
+                                           program=prog, time=0)]
+                bank_end = max((i + 1 for i, (tick, msg) in enumerate(flat)
+                                if tick == 0 and msg.type == 'control_change'
+                                and msg.channel == ch and msg.control in (0, 32)), default=0)
+                flat.insert(bank_end, program)
         for cc, key, lo, hi in ((7, 'volume', 0, 127), (10, 'pan', 0, 127)):
             if key in te:
                 val = max(lo, min(hi, int(te[key])))
@@ -315,6 +361,32 @@ def save_patch(src, patch, out_path) -> dict:
     cc_tracks = _apply_cc_edits(p['cc_edits'], flat_by_track)
     meta_count = _apply_meta_edits(p['meta_edits'], flat_by_track)
 
+    # --- rebuild -----------------------------------------------------
+    mid.tracks = [tr if flat_by_track[ti] == _flatten(tr) else _pack(flat_by_track[ti])
+                  for ti, tr in enumerate(mid.tracks)]
+    buf = io.BytesIO()
+    mid.save(file=buf)
+    return buf.getvalue(), {**edited_tracks, 'cc_tracks': cc_tracks,
+                           'meta_events': meta_count, 'track_edits': len(touched),
+                           'tracks_touched': len(touched | {int(a['track']) for a in p['adds']})}
+
+
+def write_new_midi(out_path, raw: bytes, counts: dict) -> dict:
+    """Publish a complete file exclusively; never overwrite any MIDI."""
+    out_path = Path(out_path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    with out_path.open('xb') as f:
+        try:
+            f.write(raw)
+            f.flush()
+        except OSError:
+            f.close()
+            out_path.unlink(missing_ok=True)
+            raise
+    return {'ok': True, 'path': str(out_path), 'bytes': len(raw), **counts}
+
+
+def _apply_notes(p, index, flat_by_track):
     # --- deletes -----------------------------------------------------
     deleted = 0
     for nid in p['deletes']:
@@ -333,7 +405,7 @@ def save_patch(src, patch, out_path) -> dict:
         m_on = flat[on_idx][1]
         if m_on is None:          # deleted in the same patch; update is moot
             continue
-        new_start = int(e.get('start_tick', st))
+        new_start = max(0, int(e.get('start_tick', st)))
         new_dur = int(e.get('duration_ticks', max(0, end - st)))
         new_pitch = int(e.get('pitch', pitch))
         new_vel = int(e.get('velocity', vel))
@@ -357,26 +429,33 @@ def save_patch(src, patch, out_path) -> dict:
         pitch = max(0, min(127, int(a['pitch'])))
         vel = max(1, min(127, int(a['velocity'])))
         flat = flat_by_track[ti]
-        flat.append([st, mido.Message('note_on', channel=ch, note=pitch,
-                                      velocity=vel, time=0)])
-        flat.append([st + dur, mido.Message('note_off', channel=ch, note=pitch,
-                                            velocity=0, time=0)])
+        _insert_event(flat, [st, mido.Message('note_on', channel=ch, note=pitch,
+                                              velocity=vel, time=0)], is_off=False)
+        _insert_event(flat, [st + dur, mido.Message('note_off', channel=ch, note=pitch,
+                                                    velocity=0, time=0)], is_off=True)
         added += 1
 
-    # --- rebuild -----------------------------------------------------
-    new_tracks = []
-    for ti in range(n_tracks):
-        flat = [pair for pair in flat_by_track[ti] if pair[1] is not None]
-        new_tracks.append(_pack(flat))
-    mid.tracks = new_tracks
+    for ti, flat in flat_by_track.items():
+        flat_by_track[ti] = [pair for pair in flat if pair[1] is not None]
+    return {'updated': updated, 'added': added, 'deleted': deleted}
 
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    mid.save(str(out_path))
-    return {'ok': True, 'path': str(out_path), 'bytes': out_path.stat().st_size,
-            'updated': updated, 'added': added, 'deleted': deleted,
-            'cc_tracks': cc_tracks, 'meta_events': meta_count,
-            'track_edits': len(touched),
-            'tracks_touched': len(touched | {int(a['track']) for a in p['adds']})}
+
+def _insert_event(flat, pair, *, is_off):
+    tick, msg = pair
+    at = len(flat)
+    for i, (when, current) in enumerate(flat):
+        if when > tick:
+            at = i
+            break
+        if when == tick and current.type == 'end_of_track':
+            at = i
+            break
+        if when == tick and is_off and current.type == 'note_on' and current.velocity > 0:
+            at = i
+            break
+        if when == tick and not is_off:
+            at = i + 1
+    flat.insert(at, pair)
 
 
 def _dominant_channel(flat: list[list]) -> int:

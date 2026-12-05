@@ -10,10 +10,10 @@ opened for writing, no matter which face asked.
 """
 from __future__ import annotations
 
-import time
+from uuid import uuid4
 from pathlib import Path
 
-from . import library, midi, ops
+from . import library, midi, ops, project
 from .config import Paths
 from .edit import save_patch
 
@@ -21,6 +21,17 @@ from .edit import save_patch
 def _safe(name: str) -> str:
     import re
     return re.sub(r'[^\w.-]', '_', name)[:80] or 'x'
+
+
+def summarize(doc, pid, title, has_audio):
+    return {'id': pid, 'title': title, 'has_audio': has_audio,
+            'duration': doc['duration'], 'tpb': doc['tpb'],
+            'note_count': doc['note_count'],
+            'tracks': [{'index': t['index'], 'name': t['name'],
+                        'instrument': t['instrument'], 'program': t['program'],
+                        'channel': t['channel'], 'is_drum': t['is_drum'],
+                        'notes': len(t['notes'])} for t in doc['tracks']],
+            'warnings': doc['warnings'][:20]}
 
 
 class Engine:
@@ -37,6 +48,22 @@ class Engine:
     def find(self, key: str) -> library.Piece:
         if key in self.by_id:
             return self.by_id[key]
+        # Saved copies live under the private data directory and are excluded
+        # from ordinary discovery; keep their public IDs editable after approval.
+        if '/' in key:
+            group, name = key.split('/', 1)
+            folder = {'edits': self.paths.edits, 'imports': self.paths.imports}.get(group)
+            if folder and name and Path(name).name == name:
+                path = next((folder / f'{name}{ext}' for ext in ('.mid', '.midi')
+                             if (folder / f'{name}{ext}').is_file()), None)
+                if path is not None:
+                    root_id = project.source_of(self.paths.data, key)
+                    source = self.by_id.get(root_id)
+                    piece = library.Piece(key, path.stem, path,
+                                          source.audio if source else None, group)
+                    self.by_id[key] = piece
+                    self.pieces.append(piece)
+                    return piece
         for p in self.pieces:
             if p.title == key or p.midi.stem == key:
                 return p
@@ -58,21 +85,14 @@ class Engine:
         if isinstance(piece, str):
             piece = self.find(piece)
         doc = midi.build(piece.midi)
-        return {'id': piece.id, 'title': piece.title, 'has_audio': piece.audio is not None,
-                'duration': doc['duration'], 'tpb': doc['tpb'],
-                'note_count': doc['note_count'],
-                'tracks': [{'index': t['index'], 'name': t['name'],
-                            'instrument': t['instrument'], 'program': t['program'],
-                            'channel': t['channel'], 'is_drum': t['is_drum'],
-                            'notes': len(t['notes'])} for t in doc['tracks']],
-                'warnings': doc['warnings'][:20]}
+        return summarize(doc, piece.id, piece.title, piece.audio is not None)
 
     # ---- writing ----
     def _out(self, piece, tag: str, out: str | None, out_dir: str | None) -> Path:
         if out:
             return Path(out).expanduser()
         folder = Path(out_dir).expanduser() if out_dir else self.paths.edits
-        return folder / f'{_safe(piece.title)}--{_safe(tag)}-{time.strftime("%Y%m%d-%H%M%S")}.mid'
+        return folder / f'{_safe(piece.title)}--{_safe(tag)}-{uuid4().hex[:12]}.mid'
 
     def transform(self, piece, op: str, params: dict | None = None,
                   filters: dict | None = None, *, out: str | None = None,

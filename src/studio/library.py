@@ -45,9 +45,8 @@ class Piece:
     group: str
 
     def to_dict(self) -> dict:
-        return {'id': self.id, 'title': self.title,
-                'has_audio': self.audio is not None,
-                'group': self.group}
+        return {'id': self.id, 'title': self.title, 'stem': self.midi.stem,
+                'has_audio': self.audio is not None, 'group': self.group}
 
 
 def _slug(p: Path) -> str:

@@ -46,6 +46,14 @@ def test_version_cap(tmp_path):
     assert doc['versions'][-1]['piece_id'] == f'edits/v{project.VERSION_CAP + 4}'
 
 
+def test_source_named_lineage_does_not_collide_with_link_map(tmp_path):
+    project.record_save(tmp_path, 'lineage', '/music/lineage.mid', 'edits/lineage-v1', {})
+    assert project.history(tmp_path, 'edits/lineage-v1')['source'] == 'lineage'
+    assert len(project.history(tmp_path, 'lineage')['versions']) == 1
+    assert (tmp_path / 'projects' / 'lineage-map.json').is_file()
+    assert (tmp_path / 'projects' / 'lineage.json').is_file()
+
+
 def test_lineage_is_cycle_safe(tmp_path):
     project.link(tmp_path, 'a', 'b')
     project.link(tmp_path, 'b', 'a')

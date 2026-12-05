@@ -64,15 +64,29 @@ def record_save(data_dir, source_id: str, source_path: str, piece_id: str,
     doc = load(data_dir, root)
     doc['source'] = root
     doc['source_path'] = str(source_path)
-    doc['versions'].append({
-        'at': round(time.time(), 3),
-        'piece_id': piece_id,
-        'counts': counts,
-    })
-    doc['versions'] = doc['versions'][-VERSION_CAP:]
+    if not any(v.get('piece_id') == piece_id for v in doc['versions']):
+        doc['versions'].append({
+            'at': round(time.time(), 3),
+            'piece_id': piece_id,
+            'counts': counts,
+        })
+        doc['versions'] = doc['versions'][-VERSION_CAP:]
     _write(_path(data_dir, root), doc)
     link(data_dir, piece_id, root)
     return doc
+
+
+def rollback_save(data_dir, source_id: str, piece_id: str) -> None:
+    """Remove an unpublished partial save created by a failed approval."""
+    doc = load(data_dir, source_id)
+    remaining = [v for v in doc['versions'] if v.get('piece_id') != piece_id]
+    if len(remaining) != len(doc['versions']):
+        doc['versions'] = remaining
+        _write(_path(data_dir, source_id), doc)
+    links = _lineage(data_dir)
+    if str(piece_id) in links:
+        del links[str(piece_id)]
+        _write(_lineage_path(data_dir), links)
 
 
 def save_settings(data_dir, source_id: str, settings: dict) -> dict:
@@ -85,13 +99,22 @@ def save_settings(data_dir, source_id: str, settings: dict) -> dict:
 
 # ---- lineage: a saved copy remembers the piece it was edited from ----
 def _lineage_path(data_dir) -> Path:
-    return _dir(data_dir) / 'lineage.json'
+    return _dir(data_dir) / 'lineage-map.json'
 
 
 def _lineage(data_dir) -> dict:
+    path = _lineage_path(data_dir)
+    if not path.exists():
+        # Read the legacy location once, filtering out project documents (a
+        # source literally named lineage previously collided with this file).
+        path = _dir(data_dir) / 'lineage.json'
     try:
-        doc = json.loads(_lineage_path(data_dir).read_text(encoding='utf-8'))
-        return doc if isinstance(doc, dict) else {}
+        doc = json.loads(path.read_text(encoding='utf-8'))
+        if not isinstance(doc, dict):
+            return {}
+        return {str(k): str(v) for k, v in doc.items()
+                if isinstance(v, str) and '/' in str(k)
+                and str(k).split('/', 1)[0] in ('edits', 'imports')}
     except (OSError, ValueError):
         return {}
 

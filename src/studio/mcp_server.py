@@ -12,11 +12,14 @@ from __future__ import annotations
 
 import json
 import sys
+import urllib.error
+import urllib.parse
 
+from . import __version__
 from .config import resolve
 
 PROTOCOL = '2025-06-18'
-SERVER = {'name': 'aimusic-studio', 'version': '0.2.0'}
+SERVER = {'name': 'aimusic-studio', 'version': __version__}
 
 _ENGINE = None
 
@@ -62,7 +65,7 @@ TOOLS = [
     {'name': 'read_notes',
      'description': 'List notes (absolute ticks) filtered by track index, GM program, '
                     'GM category, name substring, pitch range, tick range or velocity '
-                    'range. Use the returned ids for apply_op / delete_notes.',
+                    'range. Includes piece and revision for propose_patch; use returned ids for apply_op / delete_notes.',
      'inputSchema': {'type': 'object', 'required': ['piece'], 'properties': {
          'piece': {'type': 'string'},
          'filters': {'type': 'object', 'properties': {
@@ -73,6 +76,17 @@ TOOLS = [
              'pitch_lo': {'type': 'integer'}, 'pitch_hi': {'type': 'integer'},
              'tick_lo': {'type': 'integer'}, 'tick_hi': {'type': 'integer'},
              'vel_lo': {'type': 'integer'}, 'vel_hi': {'type': 'integer'}}}}}},
+    {'name': 'propose_patch',
+     'description': 'Suggest note changes for the human to A/B audition and accept in Studio. '
+                    'Use piece and base from read_notes; no new MIDI until accepted. '
+                    'Give a musical summary. Patch supports updates, adds and deletes.',
+     'inputSchema': {'type': 'object', 'required': ['piece', 'base', 'summary', 'patch'],
+                     'properties': {'piece': {'type': 'string'}, 'base': {'type': 'string'},
+                                    'summary': {'type': 'string'}, 'patch': {'type': 'object'}}}},
+    {'name': 'proposal_status',
+     'description': 'Read a proposal decision. If accepted, piece_id is the new editable version.',
+     'inputSchema': {'type': 'object', 'required': ['id'],
+                     'properties': {'id': {'type': 'string'}}}},
     {'name': 'list_ops',
      'description': 'Every transform this tool can run, with a one-line help.',
      'inputSchema': {'type': 'object', 'properties': {}}},
@@ -81,8 +95,8 @@ TOOLS = [
      'inputSchema': {'type': 'object', 'properties': {
          'search': {'type': 'string'}}}},
     {'name': 'apply_op',
-     'description': 'Run a transform on the selected notes and write a NEW midi file '
-                    '(the source is never modified). Example: op=transpose, '
+     'description': 'Directly save a transformed copy; source is untouched. Prefer propose_patch '
+                    'for user review unless immediate saving was explicitly requested. Example: op=transpose, '
                     'params={"semitones":2}, filters={"categories":["Strings"]}.',
      'inputSchema': {'type': 'object', 'required': ['piece', 'op'], 'properties': {
          'piece': {'type': 'string'},
@@ -186,6 +200,24 @@ def _j(obj) -> dict:
     return _text(json.dumps(obj, ensure_ascii=False, indent=1))
 
 
+def _room_piece(client, key):
+    try:
+        return client.get('/api/piece/' + urllib.parse.quote(key, safe=''))
+    except urllib.error.HTTPError as error:
+        if error.code != 404:
+            raise
+        error.close()
+    # Preserve the historic title/stem convenience and support files opened
+    # from outside the library, which the standalone Engine cannot discover.
+    rows = client.get('/api/pieces')
+    match = next((p for p in rows if p['title'] == key
+                  or p.get('stem') == key
+                  or p['id'].rsplit('/', 1)[-1] == key), None)
+    if match is None:
+        raise KeyError(f'unknown piece: {key}')
+    return client.get('/api/piece/' + urllib.parse.quote(match['id'], safe=''))
+
+
 def call(name: str, args: dict) -> dict:
     from . import room
     eng = engine()
@@ -214,17 +246,26 @@ def call(name: str, args: dict) -> dict:
         return _text('asked the window to switch')
 
     if name == 'list_pieces':
-        eng.reload()
-        return _j([{'id': p.id, 'title': p.title,
-                    'has_audio': p.audio is not None, 'group': p.group}
-                   for p in eng.pieces])
+        return _j(client.get('/api/pieces'))
 
     if name == 'get_piece':
-        return _j(eng.summary(eng.find(args['piece'])))
+        from .engine import summarize
+        doc = _room_piece(client, args['piece'])
+        return _j(summarize(doc, doc['id'], doc['title'], doc['has_audio']))
 
     if name == 'read_notes':
-        notes = eng.select(args['piece'], **(args.get('filters') or {}))
-        return _j({'count': len(notes), 'notes': notes})
+        from . import ops
+        doc = _room_piece(client, args['piece'])
+        notes = ops.select(doc, **(args.get('filters') or {}))
+        return _j({'piece': doc['id'], 'base': doc['proposal_rev'], 'tpb': doc['tpb'],
+                   'count': len(notes), 'notes': notes})
+
+    if name == 'propose_patch':
+        return _j(client.post('/api/proposals', args)['proposal'])
+
+    if name == 'proposal_status':
+        uid = urllib.parse.quote(args['id'], safe='')
+        return _j(client.get('/api/proposals?id=' + uid)['proposal'])
 
     if name == 'list_ops':
         from . import transform
@@ -323,7 +364,8 @@ def handle(req: dict):
             'serverInfo': SERVER,
             'instructions': 'Music window. open_window first, say() to speak, '
                             'listen() to hear the human. get_piece -> read_notes -> '
-                            'apply_op to edit; every write makes a NEW file.'}}
+                            'propose_patch for co-writing, proposal_status for the decision. '
+                            'Prefer proposals unless the user asks for an immediate saved copy.'}}
     if method == 'ping':
         return {'jsonrpc': '2.0', 'id': rid, 'result': {}}
     if method == 'tools/list':
@@ -332,6 +374,14 @@ def handle(req: dict):
         try:
             return {'jsonrpc': '2.0', 'id': rid,
                     'result': call(params.get('name'), params.get('arguments') or {})}
+        except urllib.error.HTTPError as e:
+            try:
+                payload = json.load(e)
+                detail = payload.get('detail') or payload.get('error') or str(e)
+            except (ValueError, AttributeError):
+                detail = str(e)
+            return {'jsonrpc': '2.0', 'id': rid,
+                    'result': {**_text(f'ERROR: {detail}'), 'isError': True}}
         except Exception as e:                  # noqa: BLE001
             return {'jsonrpc': '2.0', 'id': rid,
                     'result': {'content': [{'type': 'text', 'text': f'ERROR: {e}'}],

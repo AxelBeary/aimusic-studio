@@ -128,8 +128,27 @@ scale velocity · swing 50%/100% · snap to scale · insert/delete a time range
 
 ### Agent integration
 - same operation layer behind the browser, the CLI and MCP
-- 18 MCP tools (act + read + hear)
+- 24 MCP tools (act + read + hear + propose / check a decision)
 - a chat pane in the window, for when you want to work full-screen
+
+### Co-writing: propose first, you approve
+
+For note edits, an agent can call `read_notes` to get a piece revision, then
+`propose_patch` with a short musical explanation. Nothing is saved yet.
+Open **待审核** in the Studio window to inspect the change, audition the notes before
+and after with the built-in simple synth, then either reject it or accept it as a
+new MIDI version. The source remains untouched; accepted versions appear in version
+history and can be reopened. If the source changed since the suggestion, acceptance
+is refused as stale. The open editor is not switched automatically, so unsaved edits
+remain in place; open the new version from the piece list when you are ready.
+
+The comparison is a short (up to eight-second) note preview, not a sample-accurate
+render of your instrument or effects. Proposals are held for the lifetime of the
+local server process; restarting Studio clears unreviewed proposals. The loopback
+HTTP review endpoint is a collaboration UX, **not an OS security boundary**: a
+process already running as your local user can access or forge local requests.
+Existing direct MCP/CLI save-as tools remain available for an explicitly requested
+immediate copy; they still never overwrite the source.
 
 ---
 

@@ -6,7 +6,8 @@ import mido
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-from studio import engine  # noqa: E402
+from studio import engine, mcp_server  # noqa: E402
+from studio import __version__  # noqa: E402
 from studio.config import resolve  # noqa: E402
 
 
@@ -47,10 +48,80 @@ def build(path):
     return path
 
 
+def test_mcp_server_advertises_package_version():
+    assert mcp_server.SERVER["version"] == __version__
+
+
+def test_mcp_exposes_reviewable_co_writing_tools():
+    result = mcp_server.handle({"method": "tools/list", "id": 1})
+    tools = {tool["name"]: tool for tool in result["result"]["tools"]}
+    assert {"propose_patch", "proposal_status"} <= tools.keys()
+    assert "accept" in tools["proposal_status"]["description"]
+
+
 @pytest.fixture
 def eng(tmp_path):
     build(tmp_path / 'song.mid')
     return engine.Engine(resolve(tmp_path))
+
+
+def test_mcp_room_piece_reads_current_server_catalog():
+    class FakeClient:
+        def __init__(self):
+            self.calls = []
+
+        def get(self, path):
+            self.calls.append(path)
+            if path == '/api/piece/external-song':
+                return {'id': 'external-song', 'title': 'External song'}
+            if path == '/api/piece/album%2Fsong':
+                raise AssertionError('direct IDs should not need fallback')
+            if path == '/api/piece/Imported%20Tune':
+                import urllib.error
+                raise urllib.error.HTTPError(path, 404, 'missing', {}, None)
+            if path == '/api/piece/_full':
+                import urllib.error
+                raise urllib.error.HTTPError(path, 404, 'missing', {}, None)
+            if path == '/api/pieces':
+                return [
+                    {'id': 'opened/Imported%20Tune', 'title': 'Imported Tune', 'stem': 'Imported Tune'},
+                    {'id': 'build/demo', 'title': 'demo', 'stem': '_full'},
+                ]
+            if path == '/api/piece/opened%2FImported%2520Tune':
+                return {'id': 'opened/Imported%20Tune', 'title': 'Imported Tune'}
+            if path == '/api/piece/build%2Fdemo':
+                return {'id': 'build/demo', 'title': 'demo', 'stem': '_full'}
+            raise AssertionError(path)
+
+    client = FakeClient()
+    direct = mcp_server._room_piece(client, 'external-song')
+    assert direct['id'] == 'external-song'
+    imported = mcp_server._room_piece(client, 'Imported Tune')
+    assert imported['title'] == 'Imported Tune'
+    full = mcp_server._room_piece(client, '_full')
+    assert full['stem'] == '_full'
+
+
+def test_mcp_read_notes_returns_strong_revision(eng, monkeypatch):
+    from studio import room
+
+    piece = eng.find('song')
+    doc = eng.doc(piece)
+    doc.update({'id': piece.id, 'title': piece.title, 'has_audio': False,
+                'proposal_rev': 'sha256-current'})
+
+    class FakeClient:
+        def get(self, path):
+            assert path == '/api/piece/song'
+            return doc
+
+    monkeypatch.setattr(mcp_server, 'engine', lambda: eng)
+    monkeypatch.setattr(room, 'ensure_server', lambda paths: (FakeClient(), False))
+    result = mcp_server.call('read_notes', {'piece': 'song'})
+    payload = __import__('json').loads(result['content'][0]['text'])
+    assert payload['piece'] == 'song'
+    assert payload['base'] == 'sha256-current'
+    assert payload['count'] == 3
 
 
 def test_find_and_summary(eng):
@@ -68,6 +139,18 @@ def test_transform_writes_new_file_and_keeps_source(eng, tmp_path):
     assert (tmp_path / 'song.mid').read_bytes() == before
     out = eng.doc(res['path'])
     assert sorted(n[2] for t in out['tracks'] for n in t['notes']) == [72, 76, 79]
+
+
+def test_engine_reopens_saved_version_ids(eng):
+    res = eng.transform('song', 'transpose', {'semitones': 1}, {'tracks': [1]})
+    piece_id = 'edits/' + Path(res['path']).stem
+    piece = eng.find(piece_id)
+    assert piece.id == piece_id
+    assert eng.summary(piece)['note_count'] == 3
+    from studio import project
+    project.record_save(eng.paths.data, 'song', str(eng.paths.root / 'song.mid'),
+                        piece_id, {'updated': 3})
+    assert eng.history(piece_id)['source'] == 'song'
 
 
 def test_transform_rejects_empty_selection(eng):

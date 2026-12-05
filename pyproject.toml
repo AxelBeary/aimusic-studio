@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "aimusic-studio"
-version = "0.5.0"
+version = "0.6.0"
 description = "A local MIDI workspace that an AI agent and a human can drive together — piano roll, velocity editor, multi-track timeline, a two-way chat channel, and one operation layer shared by CLI, MCP and the browser."
 readme = "README.md"
 requires-python = ">=3.10"

@@ -2097,7 +2097,7 @@
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ piece: state.doc.id, patch: patch,
-                             base: state.doc.rev })
+                             base: state.doc.proposal_rev || state.doc.rev })
     }).then(function (r) { return r.json().then(function (j) { j._status = r.status; return j; }); })
     .then(function (res) {
       if (res.error === 'conflict') {
@@ -2443,7 +2443,9 @@
 
 
   // ───────────── 对话框 ─────────────
+  var proposalDialogSeq = 0;
   function openDlg(title, html, actions) {
+    proposalDialogSeq++;
     $('dlgTitle').textContent = title;
     $('dlgBody').innerHTML = html;
     var box = $('dlgActions');
@@ -2457,7 +2459,153 @@
     });
     $('dlg').hidden = false;
   }
-  function closeDlg() { $('dlg').hidden = true; }
+  function closeDlg() { proposalDialogSeq++; stopProposalAudio(); $('dlg').hidden = true; }
+
+  // ───────────── AI 提案：先试听改前/改后，由人决定是否另存 ─────────────
+  var proposalAudio = null, proposalTimer = null, proposalPollTimer = null;
+  function stopProposalAudio() {
+    if (proposalTimer) clearTimeout(proposalTimer);
+    proposalTimer = null;
+    if (proposalAudio) {
+      try { proposalAudio.close(); } catch (e) {}
+      proposalAudio = null;
+    }
+  }
+  function playProposalNotes(notes) {
+    stopProposalAudio();
+    if (!notes || !notes.length) { hint('这一侧没有音符可试听', true); return; }
+    var Ctx = window.AudioContext || window.webkitAudioContext;
+    if (!Ctx) { hint('浏览器不支持 WebAudio 试听', true); return; }
+    try { proposalAudio = new Ctx(); }
+    catch (e) { hint('无法启动本地试听：' + e.message, true); return; }
+    if (proposalAudio.state === 'suspended') proposalAudio.resume();
+    var ctx = proposalAudio, now = ctx.currentTime + 0.04, end = now;
+    notes.slice(0, 256).forEach(function (n) {
+      var o = ctx.createOscillator(), g = ctx.createGain();
+      var at = now + Math.max(0, n[0]), dur = Math.max(0.04, Math.min(2.2, n[1]));
+      var peak = Math.min(0.12, 0.012 + n[3] / 127 * 0.10);
+      o.type = 'triangle'; o.frequency.value = 440 * Math.pow(2, (n[2] - 69) / 12);
+      g.gain.setValueAtTime(0.0001, at);
+      g.gain.linearRampToValueAtTime(peak, at + 0.008);
+      g.gain.exponentialRampToValueAtTime(0.0001, at + dur);
+      o.connect(g); g.connect(ctx.destination); o.start(at); o.stop(at + dur + 0.03);
+      end = Math.max(end, at + dur + 0.08);
+    });
+    hint('试听 ' + notes.length + ' 个音符（简易音色）');
+    proposalTimer = setTimeout(stopProposalAudio, Math.max(250, (end - now) * 1000 + 100));
+  }
+  function proposalNoteList(section, notes) {
+    if (!notes.length) {
+      var empty = document.createElement('small'); empty.className = 'proposal-muted';
+      empty.textContent = '（此试听片段无音符）'; section.appendChild(empty); return;
+    }
+    notes.slice(0, 32).forEach(function (n) {
+      var row = document.createElement('div'); row.className = 'proposal-note';
+      row.textContent = fmtTime(n[0]) + '  ' + noteName(n[2]) + '  ×' + n[1].toFixed(2) + 's  力度 ' + n[3];
+      section.appendChild(row);
+    });
+    if (notes.length > 32) {
+      var more = document.createElement('small'); more.textContent = '另有 ' + (notes.length - 32) + ' 个音符';
+      section.appendChild(more);
+    }
+  }
+  function showProposal(id) {
+    var requestId = ++proposalDialogSeq;
+    fetch('/api/proposals?id=' + encodeURIComponent(id)).then(function (r) { return r.json(); })
+      .then(function (res) {
+        if (requestId !== proposalDialogSeq) return;
+        if (!res.proposal) { hint(res.detail || res.error || '读取提案失败', true); return; }
+        var p = res.proposal;
+        openDlg('试听后决定', '<div id="proposalDetail"></div>', [
+          {label:'拒绝', on:function () { decideProposal(p.id, 'reject'); }},
+          {label:'接受并另存 MIDI', cls:'primary', on:function () { decideProposal(p.id, 'accept'); }}
+        ]);
+        var root = $('proposalDetail');
+        var head = document.createElement('div'); head.className = 'proposal-card';
+        var title = document.createElement('div'); title.className = 'proposal-head';
+        var strong = document.createElement('b'); strong.textContent = p.title + ' · AI 提案';
+        var status = document.createElement('small'); status.textContent = '待审核'; status.title = p.base;
+        title.appendChild(strong); title.appendChild(status); head.appendChild(title);
+        var summary = document.createElement('p'); summary.textContent = p.summary; head.appendChild(summary);
+        var counts = document.createElement('small');
+        counts.textContent = '变更：新增 ' + p.counts.added + ' · 更新 ' + p.counts.updated + ' · 删除 ' + p.counts.deleted;
+        head.appendChild(counts); root.appendChild(head);
+        var d = document.createElement('div'); d.className = 'proposal-diff';
+        [['改前', p.preview.before], ['改后', p.preview.after]].forEach(function (entry) {
+          var section = document.createElement('section');
+          var h = document.createElement('h3'); h.textContent = '试听 ' + entry[0]; section.appendChild(h);
+          var play = document.createElement('button'); play.textContent = '▶ 播放' + entry[0];
+          play.onclick = function () { playProposalNotes(entry[1]); }; section.appendChild(play);
+          proposalNoteList(section, entry[1]); d.appendChild(section);
+        });
+        root.appendChild(d);
+        var note = document.createElement('p'); note.className = 'proposal-warning';
+        note.textContent = '仅试听变更附近的 8 秒简易音色；接受后另存的是完整 MIDI，真实音色以音源渲染为准。';
+        root.appendChild(note);
+      }).catch(function (e) { hint('读取提案失败：' + e.message, true); });
+  }
+  function showProposals() {
+    var requestId = ++proposalDialogSeq;
+    fetch('/api/proposals').then(function (r) { return r.json(); }).then(function (res) {
+      if (requestId !== proposalDialogSeq) return;
+      if (!res.ok) { hint('提案队列不可用', true); return; }
+      var pending = (res.proposals || []).filter(function (p) { return p.status === 'pending'; });
+      openDlg('AI 提案 · 由你决定', '<div id="proposalList" class="proposal-list"></div>');
+      var root = $('proposalList');
+      if (!pending.length) {
+        var empty = document.createElement('p'); empty.className = 'proposal-muted';
+        empty.textContent = '没有待审核提案。你可以让 AI 提出改法，再在这里试听并选择是否另存。'; root.appendChild(empty); return;
+      }
+      pending.forEach(function (p) {
+        var card = document.createElement('article'); card.className = 'proposal-card';
+        var head = document.createElement('div'); head.className = 'proposal-head';
+        var title = document.createElement('b'); title.textContent = p.title;
+        var stateText = document.createElement('small'); stateText.textContent = '待审核';
+        head.appendChild(title); head.appendChild(stateText); card.appendChild(head);
+        var summary = document.createElement('p'); summary.textContent = p.summary; card.appendChild(summary);
+        var counts = document.createElement('small');
+        counts.textContent = '新增 ' + p.counts.added + ' · 更新 ' + p.counts.updated + ' · 删除 ' + p.counts.deleted;
+        card.appendChild(counts);
+        var actions = document.createElement('div'); actions.className = 'proposal-actions';
+        var inspect = document.createElement('button'); inspect.textContent = '试听 / 查看';
+        inspect.onclick = function () { showProposal(p.id); };
+        actions.appendChild(inspect); card.appendChild(actions); root.appendChild(card);
+      });
+    }).catch(function () { hint('提案队列连接失败', true); });
+  }
+  function decideProposal(id, decision) {
+    stopProposalAudio();
+    fetch('/api/proposals/decision', {
+      method: 'POST', headers: {'Content-Type':'application/json'},
+      body: JSON.stringify({id:id, decision:decision})
+    }).then(function (r) { return r.json().then(function (v) { return {ok:r.ok, status:r.status, value:v}; }); })
+      .then(function (result) {
+        if (!result.ok) {
+          hint(result.value.detail || result.value.error || '提案未能处理', true);
+          showProposals(); return;
+        }
+        var p = result.value.proposal; closeDlg();
+        if (decision === 'accept') {
+          loadPieces(state.doc && state.doc.id).then(function () {
+            hint('已接受并另存 AI 版本；当前编辑器保持不变以保护你的草稿，请从曲目列表打开新版本');
+          });
+        } else hint('已拒绝提案，原曲未变');
+        pollProposalCount();
+      }).catch(function (e) { hint('处理提案失败：' + e.message, true); });
+  }
+  function pollProposalCount() {
+    fetch('/api/proposals').then(function (r) { return r.json(); }).then(function (res) {
+      var n = (res.proposals || []).filter(function (p) { return p.status === 'pending'; }).length;
+      $('proposalCount').textContent = n;
+      $('btnProposals').title = n ? n + ' 个 AI 提案等你试听和决定' : '没有待审核提案';
+    }).catch(function () { $('proposalCount').textContent = '…'; });
+  }
+  function startProposalPoll() {
+    pollProposalCount();
+    if (proposalPollTimer) clearInterval(proposalPollTimer);
+    proposalPollTimer = setInterval(pollProposalCount, 4000);
+  }
+
 
   function mixQuery() {
     var gains = [], mute = [];
@@ -3359,6 +3507,7 @@
     $('btnMeta').onclick = openMeta;
     $('btnStems').onclick = openStems;
     $('btnVersions').onclick = openVersions;
+    $('btnProposals').onclick = showProposals;
     $('dlgClose').onclick = closeDlg;
     $('dlg').onclick = function (ev) { if (ev.target === $('dlg')) closeDlg(); };
     if ($('btnExport')) $('btnExport').onclick = exportSel;
@@ -3521,7 +3670,8 @@
       e.preventDefault();
       var f = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0];
       if (!f) return;
-      if (!/\.(mid|midi)$/i.test(f.name)) { hint('只支持 .mid / .midi', true); return; }
+      var ext = f.name.slice(f.name.lastIndexOf('.') + 1).toLowerCase();
+      if (ext !== 'mid' && ext !== 'midi') { hint('只支持 MIDI 文件', true); return; }
       f.arrayBuffer().then(function (buf) {
         return fetch('/api/upload?name=' + encodeURIComponent(f.name), {
           method: 'POST',
@@ -3555,6 +3705,6 @@
   loadPieces().then(function (id) {
     if (id) return selectPiece(id);
     hint('曲库里没有 .mid。用 --root 指向你的音乐目录，或把 .mid 拖进窗口。', true);
-  }).then(startChat).then(startRevPoll)
+  }).then(startChat).then(startProposalPoll).then(startRevPoll)
     .catch(function (e) { hint('曲库读取失败：' + e.message, true); });
 })();
