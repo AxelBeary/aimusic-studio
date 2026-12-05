@@ -9,7 +9,12 @@ layer, and a two-way channel so it knows what you just changed.
 ![piano roll + velocity + multi-track timeline](docs/screenshot.png)
 
 ```bash
+# straight from GitHub (works now)
+pip install "git+https://github.com/AxelBeary/aimusic-studio"
+
+# or, once it is on PyPI:
 pip install aimusic-studio
+
 aimusic-studio --root ~/Music/project
 ```
 
