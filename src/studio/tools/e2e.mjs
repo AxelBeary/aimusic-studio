@@ -259,8 +259,10 @@ await page.check('#scoreChk');
 await page.waitForTimeout(900);
 log('score_view', await page.evaluate(() => {
   const n = window.__studioTest.state.notation;
-  return n && n.ok ? (n.clef + ' measures=' + n.measures.length + ' notes=' + n.note_count)
-                   : ('fail ' + JSON.stringify(n && n.detail));
+  if (!n || !n.ok) return 'fail ' + JSON.stringify(n && n.detail);
+  const st = n.staves || [];
+  return st.map(s => s.clef + ':' + s.measures.length + 'm/' + s.notes.length + 'n').join(' + ') +
+    ' total=' + n.note_count;
 }));
 await page.uncheck('#scoreChk');
 await page.waitForTimeout(250);
