@@ -486,7 +486,8 @@ def _apply_notes(p, index, flat_by_track, moved_ons, moved_offs):
     for add_idx, add in enumerate(p['adds']):
         ti = int(add['track'])
         dominant_flat = dominant_states[ti]
-        add_channel = int(add.get('channel', _dominant_channel(dominant_flat)))
+        add_channel = (int(add['channel']) if 'channel' in add
+                       else _dominant_channel(dominant_flat))
         add_channel = max(0, min(15, add_channel))
         # Track edits run after adds in the writer and rewrite every channel-
         # bearing message, including explicitly-channelled new notes.
@@ -580,7 +581,8 @@ def _apply_notes(p, index, flat_by_track, moved_ons, moved_offs):
     added = 0
     for a in p['adds']:
         ti = int(a['track'])
-        ch = int(a.get('channel', _dominant_channel(flat_by_track[ti])))
+        ch = (int(a['channel']) if 'channel' in a
+              else _dominant_channel(flat_by_track[ti]))
         ch = max(0, min(15, ch))
         st = max(0, int(a['start_tick']))
         dur = max(1, int(a['duration_ticks']))
