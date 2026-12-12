@@ -17,9 +17,9 @@ if it isn't running yet.
 """
 from __future__ import annotations
 
+import contextlib
 import json
 import os
-import contextlib
 import subprocess
 import sys
 import time
@@ -139,8 +139,8 @@ def find_port(paths: Paths, ports=DEFAULT_PORTS, host: str | None = None) -> int
     st = {}
     try:
         st = json.loads((paths.data / 'room_state.json').read_text(encoding='utf-8'))
-    except Exception:
-        pass
+    except Exception:  # no state yet, or unreadable: fall back to probing ports
+        st = {}
     host = _client_host(host or st.get('host') or '127.0.0.1')
     p = st.get('port')
     if isinstance(p, int) and _alive(p, paths, host=host):
@@ -157,9 +157,12 @@ def _file_lock(path: Path):
     with path.open('a+b') as handle:
         if os.name == 'nt':
             import msvcrt
-            handle.seek(0)
-            if not handle.read(1):
-                handle.seek(0)
+            # The lock covers byte 0.  Seed it WITHOUT a read: msvcrt locks
+            # are mandatory for reads too, so read(1) before the lock raises
+            # PermissionError whenever another process holds it and the
+            # LK_LOCK wait never runs (rev-cowrite B-1).
+            handle.seek(0, os.SEEK_END)
+            if handle.tell() == 0:
                 handle.write(b'0')
                 handle.flush()
             handle.seek(0)
@@ -223,6 +226,7 @@ def ensure_server(paths: Paths, host: str | None = None, ports=DEFAULT_PORTS) ->
         package_parent = str(Path(__file__).resolve().parents[1])
         env['PYTHONPATH'] = os.pathsep.join(filter(None, (package_parent, env.get('PYTHONPATH'))))
         proc = subprocess.Popen(cmd, cwd=str(paths.root), creationflags=creationflags, env=env,
+                                shell=False,
                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                 stdin=subprocess.DEVNULL)
         try:

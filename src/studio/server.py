@@ -17,21 +17,32 @@ import re
 import threading
 import time
 import urllib.parse
-from uuid import uuid4
-
-import mido
 from collections import OrderedDict
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from uuid import uuid4
 
-from . import __version__
-from . import (align, instruments, library, midi, notation, ops,
-                 peaks as peaksmod, project, theory)
+import mido
+
+from . import (
+    __version__,
+    align,
+    annotations,
+    instruments,
+    library,
+    midi,
+    notation,
+    ops,
+    project,
+    samples,
+    theory,
+)
+from . import peaks as peaksmod
 from .collaboration import MAX_FINISHED, MAX_MIDI_BYTES, MAX_PENDING, Proposal, stage
 from .config import Paths
 from .edit import prepare_patch, write_new_midi
-from .render import (apply_mix, filter_tracks, render as render_preview,
-                    render_stems, trim_wav)
+from .render import apply_mix, filter_tracks, render_stems, trim_wav
+from .render import render as render_preview
 
 WEB = Path(__file__).resolve().parent / 'web'
 CACHE_SCHEMA = 5          # bump when midi.py's output shape changes
@@ -47,8 +58,11 @@ def _stamp() -> str:
     return time.strftime('%Y%m%d-%H%M%S') + '-' + uuid4().hex[:12]
 
 
-class ConflictError(RuntimeError):
-    """The MIDI changed on disk after the client loaded it."""
+# The engine owns this exception: MCP, CLI and HTTP all raise it, and a
+# separate class here would silently fail every isinstance() check.
+# Deferred on purpose -- engine imports server-adjacent modules, so hoisting
+# this to the top of the file would close the cycle.
+from .engine import ConflictError, file_rev  # noqa: E402
 
 
 def as_record(value) -> dict:
@@ -82,15 +96,6 @@ def parse_gains(raw) -> dict:
         except ValueError:
             continue
     return out
-
-
-def file_rev(path: Path) -> str:
-    """Cheap optimistic-lock token: mtime + size of the MIDI file."""
-    try:
-        st = Path(path).stat()
-        return f'{st.st_mtime_ns}:{st.st_size}'
-    except OSError:
-        return '0:0'
 
 
 # ────────────────────────── mailbox ──────────────────────────
@@ -148,6 +153,7 @@ class App:
         self._source_hashes: dict[str, str] = {}
         self._cache_revs: dict[str, str] = {}
         self._offsets = align.load_offsets(self.paths.data)
+        self.annotations = annotations.AnnotationStore()
         self.rev = 0                    # bumped on every write / registration
         self.scan_session()
 
@@ -188,6 +194,12 @@ class App:
     def _cache_file(self, pid: str) -> Path:
         return self.paths.cache / f'{_safe(pid)}.v{CACHE_SCHEMA}.json'
 
+    # Lock order: _save_lock only, never acquired twice.  load() and
+    # save_settings() both take it, so a reader can never cache a value that a
+    # concurrent save already superseded (rev-studio-ui R1).  Known residual:
+    # apply_patch holds the lock across MIDI IO, so a very large project can
+    # delay a concurrent GET /api/piece (measured small MIDI only).
+    # Review trail: docs/governance/reviews/STUDIO-RESIDUALS__rev-studio__复核报告-r2.md
     def load(self, pid: str) -> dict:
         p = self.by_id.get(pid)
         if not p:
@@ -209,21 +221,141 @@ class App:
         trusted = bool(cached.get('ok')) and (
             float(cached.get('confidence') or 0) >= 0.25
             or str(cached.get('method')) in ('manual', 'auto'))
-        hist = project.history(self.paths.data, pid)
-        doc.update({'id': pid, 'title': p.title, 'group': p.group,
-                    'has_audio': p.audio is not None,
-                    'wav': f'/audio/{urllib.parse.quote(pid)}' if p.audio else None,
-                    'offset': float(cached.get('offset') or 0.0) if trusted else 0.0,
-                    'rev': source_rev, 'proposal_rev': source_hash,
-                    'settings': hist.get('settings') or {}})
-        self.cache[pid] = doc
-        self._source_hashes[pid] = source_hash
-        self._cache_revs[pid] = source_rev
-        if len(self.cache) > self.cache_max:
-            evicted, _ = self.cache.popitem(last=False)
-            self._source_hashes.pop(evicted, None)
-            self._cache_revs.pop(evicted, None)
+        # 读 settings 与发布缓存必须和 save_settings 互斥：否则保存刚好在
+        # 「读完 history」与「写入 cache」之间落地，旧 settings 会覆盖掉刚刷新的
+        # 缓存，客户端读回旧值（复核席 rev-studio-ui 残留 B：TOCTOU）。
+        with self._save_lock:
+            hist = project.history(self.paths.data, pid)
+            doc.update({'id': pid, 'title': p.title, 'group': p.group,
+                        'has_audio': p.audio is not None,
+                        'wav': f'/audio/{urllib.parse.quote(pid)}' if p.audio else None,
+                        'offset': float(cached.get('offset') or 0.0) if trusted else 0.0,
+                        'rev': source_rev, 'proposal_rev': source_hash,
+                        'settings': hist.get('settings') or {},
+                        'sample_bindings': samples.with_urls(self.paths.data, pid),
+                        'track_samples': samples.track_with_urls(self.paths.data, pid)})
+            self.cache[pid] = doc
+            self._source_hashes[pid] = source_hash
+            self._cache_revs[pid] = source_rev
+            if len(self.cache) > self.cache_max:
+                evicted, _ = self.cache.popitem(last=False)
+                self._source_hashes.pop(evicted, None)
+                self._cache_revs.pop(evicted, None)
         return doc
+
+    def save_settings(self, pid: str, settings: dict) -> dict:
+        """Save a piece's project settings and refresh the cached document.
+
+        load() caches the parsed MIDI together with the settings sidecar, so
+        without this refresh a client that just saved would read the previous
+        values back from the cache.
+        """
+        # 自带锁：load() 也在同一把锁内读 history + 发布缓存，保证「保存 →
+        # 刷新缓存」与「读盘 → 发布缓存」不会交错（TOCTOU）。
+        with self._save_lock:
+            root = project.source_of(self.paths.data, pid)
+            doc = project.save_settings(self.paths.data, root, settings)
+            saved = doc.get('settings') or {}
+            # settings 是「按源文件」存的，不是按 piece id：同一 root 下的多份另存
+            # （edits/x、edits/y …）共用同一份 settings。只刷新被保存的那一个 id 会让
+            # 其余同源缓存留着旧值（复核席 rev-studio-ui 的残留 A：预热后存 x、读 y 仍得旧值）。
+            for key in list(self.cache):
+                try:
+                    same_source = project.source_of(self.paths.data, key) == root
+                except Exception:
+                    same_source = False
+                if same_source or key == str(pid) or key == root:
+                    self.cache[key]['settings'] = saved
+        return {'root': root, 'settings': saved}
+
+
+    def sample_bindings(self, pid):
+        if pid not in self.by_id:
+            raise KeyError(pid)
+        return samples.with_urls(self.paths.data, pid)
+
+    def save_binding(self, pid, body):
+        p = self.by_id.get(pid)
+        if not p:
+            raise KeyError(pid)
+        note_id = str(body.get('note_id') or body.get('note') or '')
+        if not note_id:
+            raise ValueError('note_id is required')
+        ids = {n[4] for t in midi.build(p.midi)['tracks'] for n in t['notes']}
+        if note_id not in ids:
+            raise ValueError('note id is not in this piece')
+        spec = samples.normalize_binding(self.paths.root, body)
+        with self._save_lock:
+            bindings = project.load_bindings(self.paths.data, pid)
+            bindings[note_id] = spec
+            project.save_bindings(self.paths.data, pid, bindings)
+            self.invalidate(pid)
+        return samples.with_urls(self.paths.data, pid).get(note_id)
+
+    def remove_binding(self, pid, note_id):
+        if pid not in self.by_id:
+            raise KeyError(pid)
+        with self._save_lock:
+            bindings = project.load_bindings(self.paths.data, pid)
+            if str(note_id or '') not in bindings:
+                return {'ok': True, 'removed': False}
+            bindings.pop(str(note_id or ''))
+            project.save_bindings(self.paths.data, pid, bindings)
+            self.invalidate(pid)
+        return {'ok': True, 'removed': True}
+
+
+    def track_bindings(self, pid):
+        if pid not in self.by_id:
+            raise KeyError(pid)
+        return samples.track_with_urls(self.paths.data, pid)
+
+    def save_track_binding(self, pid, body):
+        p = self.by_id.get(pid)
+        if not p:
+            raise KeyError(pid)
+        track = body.get('track')
+        if type(track) is not int:
+            raise ValueError('track must be an integer')
+        ids = {t['index'] for t in midi.build(p.midi)['tracks']}
+        if track not in ids:
+            raise ValueError('track index is not in this piece')
+        spec = samples.normalize_track_binding(self.paths.root, body)
+        key = str(track)
+        with self._save_lock:
+            bindings = project.load_track_bindings(self.paths.data, pid)
+            bindings[key] = spec
+            project.save_track_bindings(self.paths.data, pid, bindings)
+            self.invalidate(pid)
+        return samples.track_with_urls(self.paths.data, pid).get(key)
+
+    def remove_track_binding(self, pid, track):
+        if pid not in self.by_id:
+            raise KeyError(pid)
+        if type(track) is not int:
+            raise ValueError('track must be an integer')
+        key = str(track)
+        with self._save_lock:
+            bindings = project.load_track_bindings(self.paths.data, pid)
+            if key not in bindings:
+                return {'ok': True, 'removed': False}
+            bindings.pop(key)
+            project.save_track_bindings(self.paths.data, pid, bindings)
+            self.invalidate(pid)
+        return {'ok': True, 'removed': True}
+
+    def track_sample_file(self, pid, track):
+        spec, source = samples.resolve_track(self.paths.data, pid, track)
+        if not spec or not source:
+            return None
+        path, _rel = samples.normalize_source(self.paths.root, source)
+        return path
+    def sample_file(self, pid, note_id):
+        spec, source = samples.resolve(self.paths.data, pid, note_id)
+        if not spec or not source:
+            return None
+        path, _rel = samples.normalize_source(self.paths.root, source)
+        return path
 
     def invalidate(self, pid: str):
         self.cache.pop(pid, None)
@@ -300,10 +432,19 @@ class App:
         target = target_dir / name
         if f'edits/{target.stem}' in self.by_id:
             raise ConflictError('a saved version already has that name')
-        raw, counts = prepare_patch(source, patch)
+        raw, counts, id_changes = prepare_patch(source, patch)
+        moved = orphans = None
+        bindings = project.load_bindings(self.paths.data, p.id)
+        if bindings:
+            moved, orphans = project.rekey_bindings(
+                bindings, id_changes['id_map'], id_changes['deleted_ids'])
+        if not moved and not orphans:
+            moved = orphans = None
         res = write_new_midi(target, raw, counts)
+        res.update(id_changes)
         try:
-            result = self._publish_version(p, root, target, res)
+            result = self._publish_version(p, root, target, res,
+                                           bindings=moved, orphans=orphans)
         except OSError:
             project.rollback_save(self.paths.data, root, f'edits/{target.stem}')
             target.unlink(missing_ok=True)
@@ -311,14 +452,16 @@ class App:
         self.pending = []
         return result
 
-    def _publish_version(self, p, root, target, res):
+    def _publish_version(self, p, root, target, res, *, bindings=None, orphans=None):
         pid = f'edits/{target.stem}'
         project.record_save(self.paths.data, root, str(p.midi), pid, {
             'updated': res.get('updated', 0), 'added': res.get('added', 0),
             'deleted': res.get('deleted', 0),
             'cc_tracks': res.get('cc_tracks', 0),
             'meta_events': res.get('meta_events', 0),
-        })
+        }, bindings=bindings, orphans=orphans)
+        if orphans:
+            res['orphan_bindings'] = dict(orphans)
         newp = self.register(target, group='edits', audio=p.audio)
         res.update({'piece_id': newp.id, 'title': newp.title,
                     'source': str(p.midi), 'source_untouched': True,
@@ -348,12 +491,13 @@ class App:
                 raise ConflictError('proposal queue is full; review a pending proposal first')
             p = self.by_id[pid]
             source = self._proposal_source(p.midi, base)
-            raw, counts, preview = stage(source, patch)
+            raw, counts, preview, id_changes = stage(source, patch)
             uid = uuid4().hex
             info = {'id': uid, 'piece': pid, 'title': p.title, 'base': base,
                     'summary': summary.strip(), 'status': 'pending',
                     'counts': counts, 'preview': preview}
-            self.proposals[uid] = Proposal(info, hashlib.sha256(source).hexdigest(), raw)
+            self.proposals[uid] = Proposal(info, hashlib.sha256(source).hexdigest(),
+                                           raw, id_changes)
             return info.copy()
 
     def proposal_list(self, uid=None):
@@ -382,6 +526,14 @@ class App:
                 if hashlib.sha256(source).hexdigest() != proposal.source_hash:
                     raise ConflictError('source MIDI changed since the preview; ask for a new proposal')
                 root = project.source_of(self.paths.data, p.id)
+                moved = orphans = None
+                bindings = project.load_bindings(self.paths.data, p.id)
+                if bindings:
+                    moved, orphans = project.rekey_bindings(
+                        bindings, proposal.id_changes['id_map'],
+                        proposal.id_changes['deleted_ids'])
+                if not moved and not orphans:
+                    moved = orphans = None
                 if target.exists():
                     if target.read_bytes() != proposal.raw:
                         raise ConflictError('an unexpected file already occupies this proposal version')
@@ -390,7 +542,8 @@ class App:
                 else:
                     res = write_new_midi(target, proposal.raw, info['counts'])
                 try:
-                    res = self._publish_version(p, root, target, res)
+                    res = self._publish_version(p, root, target, res,
+                                               bindings=moved, orphans=orphans)
                 except OSError:
                     # Keep the file until sidecars are rolled back so a retry
                     # can finish cleanup if the metadata filesystem is failing.
@@ -398,6 +551,8 @@ class App:
                     target.unlink(missing_ok=True)
                     raise
                 info['piece_id'] = res['piece_id']
+                if res.get('orphan_bindings'):
+                    info['orphan_bindings'] = res['orphan_bindings']
             elif target.exists():
                 if target.read_bytes() != proposal.raw:
                     raise ConflictError('cannot reject: unexpected data exists at this proposal path')
@@ -476,6 +631,86 @@ def make_handler(app: App):
             vals = qs.get(name)
             return vals[0] if vals else default
 
+        # ---- annotations (human marks a span, agent reads the context) ----
+        @staticmethod
+        def _wants_annotation_context(ann):
+            return (bool(ann.get('note_ids')) or ann.get('start_tick') is not None
+                    or ann.get('end_tick') is not None or ann.get('track') is not None)
+
+        def _annotation_context(self, pid, ann):
+            return annotations.build_context(
+                app.load(pid), ann.get('note_ids') or [],
+                ann.get('start_tick'), ann.get('end_tick'), ann.get('track'))
+
+        def _annotation_save(self, data):
+            pid = data.get('piece')
+            if not isinstance(pid, str) or not pid:
+                return self._json({'error': 'missing piece'}, 400)
+            if pid not in app.by_id:
+                return self._json({'error': 'unknown piece', 'id': pid}, 404)
+            aid = data.get('id')
+            if aid is not None and (not isinstance(aid, str) or not aid):
+                return self._json({'error': 'bad annotation id'}, 400)
+            fields = {name: data[name] for name in
+                      ('comment', 'note_ids', 'start_tick', 'end_tick', 'track',
+                       'time_space') if name in data}
+            try:
+                if aid:
+                    current = app.annotations.get(aid)
+                    if current['piece_id'] != pid:
+                        return self._json({'error': 'unknown annotation', 'id': aid}, 404)
+                    ann = app.annotations.update(aid, **fields)
+                    # The context snapshot follows the selection, but it is not
+                    # an instruction: refreshing it never bumps the version.
+                    if set(fields) & {'note_ids', 'start_tick', 'end_tick',
+                                      'track', 'time_space'}:
+                        context = (self._annotation_context(pid, ann)
+                                   if self._wants_annotation_context(ann) else None)
+                        ann = app.annotations.update(aid, context=context)
+                    return self._json({'ok': True, 'annotation': ann})
+                if 'comment' not in data:
+                    return self._json({'error': 'missing comment'}, 400)
+                ann = app.annotations.create(
+                    pid, actor=str(data.get('actor') or 'human'), **fields)
+                if self._wants_annotation_context(ann):
+                    ann = app.annotations.update(
+                        ann['id'], context=self._annotation_context(pid, ann))
+                return self._json({'ok': True, 'annotation': ann}, 201)
+            except KeyError:
+                return self._json({'error': 'unknown annotation', 'id': aid}, 404)
+            except ValueError as exc:
+                return self._json({'error': 'annotation rejected',
+                                   'detail': str(exc)}, 400)
+
+        def _annotation_decision(self, data):
+            aid = data.get('id')
+            if not isinstance(aid, str) or not aid:
+                return self._json({'error': 'missing id'}, 400)
+            action = data.get('action')
+            if action not in ('complete', 'dismiss'):
+                return self._json(
+                    {'error': 'action must be complete or dismiss'}, 400)
+            try:
+                ann = app.annotations.decide(
+                    aid, action=action,
+                    request_version=data.get('request_version'),
+                    note=data.get('note'),
+                    actor=str(data.get('actor') or 'agent'))
+            except KeyError:
+                return self._json({'error': 'unknown annotation', 'id': aid}, 404)
+            except annotations.ConflictError as exc:
+                current = None
+                try:
+                    current = app.annotations.get(aid)['request_version']
+                except KeyError:
+                    pass
+                return self._json({'error': 'conflict', 'detail': str(exc),
+                                   'current_version': current}, 409)
+            except ValueError as exc:
+                return self._json({'error': 'annotation rejected',
+                                   'detail': str(exc)}, 400)
+            return self._json({'ok': True, 'annotation': ann})
+
         # ---- GET ----
         def do_GET(self):
             u = urllib.parse.urlparse(self.path)
@@ -495,6 +730,29 @@ def make_handler(app: App):
                     return self._json({'ok': True, **app.proposal_list(self._qs('id'))})
                 except KeyError:
                     return self._json({'error': 'unknown proposal'}, 404)
+
+            if path == '/api/annotations':
+                pid = self._qs('piece')
+                if pid is not None and pid not in app.by_id:
+                    return self._json({'error': 'unknown piece', 'id': pid}, 404)
+                try:
+                    rows = app.annotations.list(pid, self._qs('status'))
+                except ValueError as exc:
+                    return self._json({'error': 'bad annotation query',
+                                       'detail': str(exc)}, 400)
+                return self._json({'ok': True, 'annotations': rows})
+
+            if path == '/api/annotations/context':
+                pid = self._qs('piece') or ''
+                if not pid:
+                    return self._json({'error': 'missing piece'}, 400)
+                if pid not in app.by_id:
+                    return self._json({'error': 'unknown piece', 'id': pid}, 404)
+                try:
+                    return self._json(app.annotations.context(pid))
+                except ValueError as exc:
+                    return self._json({'error': 'bad annotation query',
+                                       'detail': str(exc)}, 400)
 
             if path == '/api/health':
                 return self._json({'ok': True, 'pieces': len(app.pieces),
@@ -574,6 +832,49 @@ def make_handler(app: App):
                     return self._json({'error': 'no audio'}, 404)
                 return self._file(p.audio)
 
+            if path == '/api/sample-bindings':
+                pid = self._qs('piece') or self._qs('id') or ''
+                try:
+                    return self._json({'ok': True,
+                                       'bindings': app.sample_bindings(pid)})
+                except KeyError:
+                    return self._json({'error': 'unknown piece'}, 404)
+
+            if path == '/api/sample-info':
+                try:
+                    return self._json({'ok': True, **samples.inspect_source(
+                        app.paths.root, self._qs('source'))})
+                except FileNotFoundError as exc:
+                    return self._json({'error': 'missing sample',
+                                       'detail': str(exc)}, 404)
+                except ValueError as exc:
+                    return self._json({'error': 'invalid sample',
+                                       'detail': str(exc)}, 400)
+            if path == '/api/samples':
+                return self._json({'ok': True,
+                                   'files': samples.list_sources(app.paths.root)})
+
+            if path == '/api/track-samples':
+                pid = self._qs('piece') or self._qs('id') or ''
+                try:
+                    return self._json({'ok': True,
+                                       'bindings': app.track_bindings(pid)})
+                except KeyError:
+                    return self._json({'error': 'unknown piece'}, 404)
+
+            if path == '/api/sample':
+                try:
+                    track = self._qs('track')
+                    if track not in (None, ''):
+                        sample = app.track_sample_file(self._qs('piece'), int(track))
+                    else:
+                        sample = app.sample_file(self._qs('piece'), self._qs('note'))
+                except (ValueError, TypeError):
+                    sample = None   # bound source vanished or left the root
+                if sample is None:
+                    return self._json({'error': 'missing sample'}, 404)
+                return self._file(sample)
+
             if path == '/api/pending_edits':
                 return self._json({'ok': True, 'edits': app.pending,
                                    'seq': app.pending_seq})
@@ -652,8 +953,8 @@ def make_handler(app: App):
                 src = mixed
             out = app.paths.previews / (_safe(pid) + tag + '.wav')
             if (not out.exists()) or out.stat().st_mtime < src.stat().st_mtime:
-                ok, dt, msg = render_preview(src, out, app.paths.soundfont,
-                                             app.paths.fluidsynth)
+                ok, _, msg = render_preview(src, out, app.paths.soundfont,
+                                            app.paths.fluidsynth)
                 if not ok:
                     return self._json({'error': 'render failed', 'detail': msg}, 500)
             return self._json({'ok': True, 'url': '/previewfile/' + out.name,
@@ -705,8 +1006,8 @@ def make_handler(app: App):
                 return self._json({'error': 'end must be after start'}, 400)
             full = app.paths.previews / (_safe(pid) + '.wav')
             if (not full.exists()) or full.stat().st_mtime < p.midi.stat().st_mtime:
-                ok, dt, msg = render_preview(p.midi, full, app.paths.soundfont,
-                                             app.paths.fluidsynth)
+                ok, _, msg = render_preview(p.midi, full, app.paths.soundfont,
+                                            app.paths.fluidsynth)
                 if not ok:
                     return self._json({'error': 'render failed', 'detail': msg}, 500)
             out = app.paths.previews / f'{_safe(pid)}--{int(a * 1000)}-{int(b * 1000)}.wav'
@@ -721,6 +1022,29 @@ def make_handler(app: App):
         def do_POST(self):
             u = urllib.parse.urlparse(self.path)
 
+            if u.path == '/api/import-sample':
+                try:
+                    raw = self._body()
+                except ValueError as e:
+                    return self._json({'error': str(e)}, 413)
+                if not raw:
+                    return self._json({'error': 'empty file'}, 400)
+                name = _safe(self._qs('name') or 'sample.wav')
+                ext = Path(name).suffix.lower()
+                if ext not in samples.AUDIO_EXT:
+                    return self._json({'error': 'unsupported sample type',
+                                       'detail': 'use wav/mp3/ogg/flac/m4a'}, 400)
+                folder = app.paths.root / 'samples'
+                folder.mkdir(parents=True, exist_ok=True)
+                target = folder / name
+                n = 1
+                while target.exists():
+                    target = folder / f'{Path(name).stem}-{n}{ext}'
+                    n += 1
+                target.write_bytes(raw)
+                source = target.relative_to(app.paths.root).as_posix()
+                return self._json({'ok': True, 'source': source,
+                                   'bytes': len(raw)})
             if u.path == '/api/upload':
                 try:
                     raw = self._body()
@@ -765,6 +1089,50 @@ def make_handler(app: App):
                 except OSError:
                     return self._json({'error': 'could not read or save MIDI'}, 500)
 
+            if u.path in ('/api/annotations', '/api/annotations/decision'):
+                if not isinstance(data, dict):
+                    return self._json({'error': 'request must be an object'}, 400)
+                if u.path == '/api/annotations':
+                    return self._annotation_save(data)
+                return self._annotation_decision(data)
+
+            if u.path == '/api/sample-bindings':
+                if not isinstance(data, dict):
+                    return self._json({'error': 'request must be an object'}, 400)
+                pid = str(data.get('piece') or '')
+                try:
+                    if 'remove' in data:
+                        if not isinstance(data['remove'], bool):
+                            raise ValueError('remove must be a boolean')
+                        if data['remove']:
+                            return self._json(app.remove_binding(
+                                pid, data.get('note_id') or data.get('note')))
+                    return self._json({'ok': True,
+                                       'binding': app.save_binding(pid, data)})
+                except KeyError:
+                    return self._json({'error': 'unknown piece'}, 404)
+                except (ValueError, TypeError) as exc:
+                    return self._json({'error': 'invalid binding',
+                                       'detail': str(exc)}, 400)
+
+            if u.path == '/api/track-samples':
+                if not isinstance(data, dict):
+                    return self._json({'error': 'request must be an object'}, 400)
+                pid = str(data.get('piece') or '')
+                try:
+                    if 'remove' in data:
+                        if not isinstance(data['remove'], bool):
+                            raise ValueError('remove must be a boolean')
+                        if data['remove']:
+                            return self._json(app.remove_track_binding(
+                                pid, data.get('track')))
+                    return self._json({'ok': True,
+                                       'binding': app.save_track_binding(pid, data)})
+                except KeyError:
+                    return self._json({'error': 'unknown piece'}, 404)
+                except (ValueError, TypeError) as exc:
+                    return self._json({'error': 'invalid track binding',
+                                       'detail': str(exc)}, 400)
             if u.path == '/api/say':
                 text = str(data.get('text') or '').strip()
                 if not text:
@@ -915,12 +1283,9 @@ def make_handler(app: App):
                 if not pid:
                     return self._json({'error': 'missing id'}, 400)
                 if 'settings' in data:
-                    with app._save_lock:
-                        root = project.source_of(app.paths.data, pid)
-                        doc = project.save_settings(app.paths.data, root,
-                                                    data.get('settings') or {})
-                    return self._json({'ok': True, 'source': root,
-                                       'settings': doc.get('settings') or {}})
+                    saved = app.save_settings(pid, data.get('settings') or {})
+                    return self._json({'ok': True, 'source': saved['root'],
+                                       'settings': saved['settings']})
                 return self._json(visible_history(app, pid))
 
             if u.path == '/api/open':
@@ -983,8 +1348,8 @@ def make_handler(app: App):
                                        time=0))
                 evs = []
                 for n in ns:
-                    st = int(round((float(n['start']) - start0) * tpb * 2))
-                    dur = max(1, int(round(float(n['dur']) * tpb * 2)))
+                    st = round((float(n['start']) - start0) * tpb * 2)
+                    dur = max(1, round(float(n['dur']) * tpb * 2))
                     evs.append((max(0, st), 1, int(n['pitch']), int(n['vel'])))
                     evs.append((max(0, st) + dur, 0, int(n['pitch']), 0))
                 evs.sort(key=lambda e: (e[0], e[1]))

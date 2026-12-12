@@ -1,21 +1,20 @@
 [build-system]
-requires = ["setuptools>=68"]
+requires = ["setuptools>=77.0.3"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "aimusic-studio"
-version = "0.6.0"
+version = "0.7.0"
 description = "A local MIDI workspace that an AI agent and a human can drive together — piano roll, velocity editor, multi-track timeline, a two-way chat channel, and one operation layer shared by CLI, MCP and the browser."
 readme = "README.md"
 requires-python = ">=3.10"
-license = { text = "MIT" }
+license = "MIT"
 authors = [{ name = "aimusic-studio contributors" }]
 keywords = ["midi", "daw", "agent", "mcp", "music", "piano-roll"]
 classifiers = [
   "Development Status :: 4 - Beta",
   "Environment :: Web Environment",
   "Intended Audience :: End Users/Desktop",
-  "License :: OSI Approved :: MIT License",
   "Programming Language :: Python :: 3",
   "Topic :: Multimedia :: Sound/Audio :: MIDI",
 ]
@@ -23,18 +22,38 @@ dependencies = ["mido>=1.3"]
 
 [project.optional-dependencies]
 preview = ["numpy>=1.24"]
-dev = ["pytest>=7", "playwright>=1.40"]
+dev = ["playwright>=1.40", "pytest>=7"]
 
 [project.scripts]
 aimusic-studio = "studio.cli:main"
 
 [project.urls]
 Homepage = "https://github.com/AxelBeary/aimusic-studio"
-Source = "https://github.com/AxelBeary/aimusic-studio"
 
 [tool.setuptools]
-package-dir = { "" = "src" }
 packages = ["studio"]
+package-dir = { "" = "src" }
+include-package-data = false
 
 [tool.setuptools.package-data]
-studio = ["web/*"]
+studio = ["web/*.js", "web/*.css", "web/*.html", "docs/CO-WRITING.md", "docs/SAMPLING.md"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"
+
+[tool.ruff.lint]
+# Deliberately a short allowlist, not "all of RUF": RUF001/RUF003 flag every
+# CJK character in this project's strings and comments as "ambiguous unicode",
+# and RUF022 explodes a compact 4-line __all__ into 20 lines.
+# E501/B905/B904 are left out too -- they are style taste, and this codebase
+# keeps long CJK docstrings and hand-checked zip() pairs on purpose.
+select = ["E4", "E7", "E9", "F", "I", "UP"]
+# Kept on purpose so the next sweep does not silently change behaviour:
+#   TRY004 -- CLI/MCP/HTTP/tests all catch ValueError for bad values and bad
+#             types alike; splitting them rewrites a published error contract.
+#   BLE001 -- the isolation boundaries around audio decode, JSON state files
+#             and subprocess probes; narrowing them turns degrades into crashes.
+#   UP009  -- half the tree carries an explicit coding line and half does not;
+#             removing it from six files only reshuffles the inconsistency.
+ignore = ["TRY004", "BLE001", "UP009"]

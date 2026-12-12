@@ -51,13 +51,22 @@ def _flatten(track) -> list[list]:
     return out
 
 
-def _pack(flat: list[list], moved_ons: set[int], moved_offs: set[int]) -> mido.MidiTrack:
-    """Pack edited events without reordering untouched controllers or note pairs."""
+def _pack(flat: list[list], moved_ons: set[int], moved_offs: set[int],
+          tokens: dict[int, object] | None = None,
+          pairs: dict[int, int] | None = None):
+    """Pack edited events without reordering untouched controllers or note pairs.
+
+    When *tokens* is supplied (id(message in *flat*) -> provenance token), the
+    return value is ``(track, token_at)``; ``token_at`` maps the packed message
+    index of every note-on to that note's token.  prepare_patch uses it to
+    report old id -> new id without guessing identity from attributes.
+    """
     from itertools import groupby
 
     end_events = [(tick, msg) for tick, msg in flat if msg.type == 'end_of_track']
     events_flat = [(tick, msg) for tick, msg in flat if msg.type != 'end_of_track']
     tr, prev = mido.MidiTrack(), 0
+    token_at: dict[int, object] = {}
     for tick, events in groupby(sorted(events_flat, key=lambda pair: pair[0]), key=lambda pair: pair[0]):
         bucket = [msg for _, msg in events]
         # A note end that moved onto a same-key onset must precede that onset.
@@ -67,6 +76,19 @@ def _pack(flat: list[list], moved_ons: set[int], moved_offs: set[int]) -> mido.M
                              if msg.type == 'note_on' and msg.velocity > 0
                              and (msg.channel, msg.note) == key), None)
             off_index = next(i for i, msg in enumerate(bucket) if msg is off)
+            partner = pairs.get(id(off)) if pairs else None
+            if partner is not None:
+                partner_pos = next((i for i, msg in enumerate(bucket)
+                                    if id(msg) == partner), None)
+                if partner_pos is not None:
+                    # An off must close its own onset, and no later same-key
+                    # onset may sit between the two (LIFO would pop the wrong
+                    # note).  Place it right after its partner.
+                    bucket.pop(off_index)
+                    partner_pos = next(i for i, msg in enumerate(bucket)
+                                       if id(msg) == partner)
+                    bucket.insert(partner_pos + 1, off)
+                    continue
             if on_index is not None and off_index > on_index:
                 bucket.pop(off_index)
                 on_index = next(i for i, msg in enumerate(bucket)
@@ -81,13 +103,24 @@ def _pack(flat: list[list], moved_ons: set[int], moved_offs: set[int]) -> mido.M
             onset_index = next(i for i, msg in enumerate(bucket) if msg is onset)
             bucket.pop(onset_index)
             key = (onset.channel, onset.note)
+            own_off = pairs.get(id(onset)) if pairs else None
             same_key = [i for i, msg in enumerate(bucket)
                         if hasattr(msg, 'channel') and hasattr(msg, 'note')
                         and (msg.channel, msg.note) == key
-                        and (msg.type == 'note_on' or _is_off(msg))]
+                        and (msg.type == 'note_on' or _is_off(msg))
+                        and id(msg) != own_off]
             at = same_key[-1] + 1 if same_key else min(onset_index, len(bucket))
+            if own_off is not None:
+                off_pos = next((i for i, msg in enumerate(bucket)
+                                if id(msg) == own_off), None)
+                if off_pos is not None:
+                    at = min(at, off_pos)
             bucket.insert(at, onset)
         for msg in bucket:
+            if tokens is not None and msg.type == 'note_on' and msg.velocity > 0:
+                tok = tokens.get(id(msg))
+                if tok is not None:
+                    token_at[len(tr)] = tok
             tr.append(msg.copy(time=tick - prev))
             prev = tick
     if end_events:
@@ -97,43 +130,62 @@ def _pack(flat: list[list], moved_ons: set[int], moved_offs: set[int]) -> mido.M
             prev = end_tick
     else:
         tr.append(mido.MetaMessage('end_of_track', time=0))
-    return tr
+    return (tr, token_at) if tokens is not None else tr
+
+
+def note_id(track_index: int, start_tick: int, pitch: int, channel: int,
+             occurrence: int) -> str:
+    """Stable note identity: entity attributes, never a message index.
+
+    D-025 §3 / DESIGN 20261207-stable-note-id §2.2.  The id is built from the
+    note's own attributes plus its occurrence inside a group of otherwise
+    identical notes, so:
+
+    * re-parsing the same bytes yields the same ids (unlike UUIDs);
+    * editing velocity / duration keeps the id (those fields are not part of
+      it), so a client can hold an id across several edits;
+    * moving a note or changing its pitch gives it a new identity, because the
+      note at the old position no longer exists;
+    * two notes with identical (track, start, pitch, channel) stay distinct
+      via `occurrence`.
+
+    Nothing here depends on MIDI message indices, which is what keeps the door
+    open for sampled regions to use the same identity scheme later.
+    """
+    return f'{track_index}:{start_tick}:{pitch}:{channel}:{occurrence}'
 
 
 def _note_rec(ti: int, idx: int, track_name: str, channel: int, pitch: int,
-              start: int, end: int, velocity: int) -> dict:
-    return {'id': f'{ti}:{idx}', 'track_index': ti, 'track_name': track_name,
+              start: int, end: int, velocity: int,
+              occurrence: int = 0) -> dict:
+    return {'id': note_id(ti, start, pitch, channel, occurrence),
+            'track_index': ti, 'track_name': track_name,
             'channel': channel, 'pitch': pitch, 'start_tick': start,
-            'duration_ticks': end - start, 'velocity': velocity}
+            'duration_ticks': end - start, 'velocity': velocity,
+            # Internal only: where the pair lives in the event list, so the
+            # writer can find it again.  Never sent to clients.
+            'on_index': idx, 'off_index': None, 'occurrence': occurrence}
 
 
-def _overlapping_note_ids(mid):
-    ambiguous = set()
-    for ti, track in enumerate(mid.tracks):
-        tick, active = 0, {}
-        for mi, msg in enumerate(track):
-            tick += msg.time
-            if msg.type == 'note_on' and msg.velocity > 0:
-                key = (msg.channel, msg.note)
-                previous = active.setdefault(key, [])
-                if previous:
-                    ambiguous.update(f'{ti}:{idx}' for idx in previous)
-                    ambiguous.add(f'{ti}:{mi}')
-                previous.append(mi)
-            elif _is_off(msg):
-                key = (msg.channel, msg.note)
-                if active.get(key):
-                    active[key].pop()
-    return ambiguous
+def scan_track(track, ti: int):
+    """Single pairing rule for the whole product (D-025 §3, DESIGN §2.1).
 
+    Returns (records, last_tick).  Each record is a dict with start_tick,
+    end_tick, on_index, off_index (None when the note never got a note_off),
+    channel, pitch, velocity, occurrence.
 
-def _scan(track, ti: int):
-    """Yield (start_tick, on_msg_index, end_tick, off_index, channel, pitch, vel).
+    Rules, in one place so the reader and the writer can never disagree again:
 
-    off_index is None when the note never got a matching note_off.
+    * same (channel, pitch) note_on events go on a **stack**; a note_off closes
+      the **top** of that stack (LIFO) — the behaviour of real synths, and the
+      rule the Rust kernel already uses;
+    * a note that never gets a note_off is closed at the track's last tick;
+    * **nothing is dropped**: overlapping same-pitch notes are kept as separate
+      notes, and a zero-length note (note_on and note_off at the same tick) is
+      a legal note with duration 0.
     """
     tick, open_notes = 0, {}
-    out = []
+    raw = []
     for mi, msg in enumerate(track):
         tick += msg.time
         if msg.type == 'note_on' and msg.velocity > 0:
@@ -141,28 +193,52 @@ def _scan(track, ti: int):
                 (tick, msg.velocity, mi))
         elif _is_off(msg):
             key = (msg.channel, msg.note)
-            if open_notes.get(key):
-                st, vel, on_idx = open_notes[key].pop()
-                out.append((st, on_idx, tick, mi, msg.channel, msg.note, vel))
+            stack = open_notes.get(key)
+            if stack:
+                st, vel, on_idx = stack.pop()
+                raw.append((st, on_idx, tick, mi, msg.channel, msg.note, vel))
     for (ch, pitch), rest in open_notes.items():
         for st, vel, on_idx in rest:
-            out.append((st, on_idx, tick, None, ch, pitch, vel))
-    out.sort(key=lambda r: r[0])
+            raw.append((st, on_idx, tick, None, ch, pitch, vel))
+
+    # Occurrence disambiguates notes that share (track, start, pitch, channel).
+    # Ordered by note_on position in the file so the result is deterministic
+    # for identical bytes.
+    raw.sort(key=lambda r: (r[0], r[1]))
+    seen: dict[tuple, int] = {}
+    out = []
+    for st, on_idx, end, off_idx, ch, pitch, vel in raw:
+        key = (st, pitch, ch)
+        occ = seen.get(key, 0)
+        seen[key] = occ + 1
+        out.append({'start_tick': st, 'end_tick': end, 'on_index': on_idx,
+                    'off_index': off_idx, 'channel': ch, 'pitch': pitch,
+                    'velocity': vel, 'occurrence': occ})
     return out, tick
 
 
-def read_notes(path) -> dict:
-    """Parse notes with a stable id: '<track index>:<index of its note_on in that track>'.
+# Kept as a thin alias so existing call sites keep working.
+def _scan(track, ti: int):
+    return scan_track(track, ti)
 
-    Note: message indices are counted on the file as read, so an id stays valid
-    only for that exact file — which is why every save writes a NEW file.
+
+def read_notes(path) -> dict:
+    """Parse notes with a stable, attribute-derived id (see `note_id`).
+
+    Ids no longer encode message indices, so editing one note no longer
+    invalidates every id after it.  Overlapping same-pitch notes and
+    zero-length notes are both preserved.
     """
     mid = mido.MidiFile(str(path))
     tracks = []
     for ti, tr in enumerate(mid.tracks):
-        recs, _ = _scan(tr, ti)
-        notes = [_note_rec(ti, r[1], tr.name or '', r[4], r[5], r[0], r[2], r[6])
+        recs, _ = scan_track(tr, ti)
+        notes = [_note_rec(ti, r['on_index'], tr.name or '', r['channel'],
+                           r['pitch'], r['start_tick'], r['end_tick'],
+                           r['velocity'], r['occurrence'])
                  for r in recs]
+        for note, rec in zip(notes, recs):
+            note['off_index'] = rec['off_index']
         if notes:
             tracks.append({'index': ti, 'name': tr.name or '', 'notes': notes})
     return {'tpb': mid.ticks_per_beat, 'type': mid.type, 'tracks': tracks}
@@ -273,24 +349,33 @@ def _apply_meta_edits(meta, flat_by_track):
             flat_by_track[ti] = [p for p in flat if p[1].type != msg_type]
         host_flat = flat_by_track[host]
         for e in entries:
+            if not isinstance(e, dict):
+                raise ValueError(f'{key} entries must be objects')
             tick = max(0, int(e.get('tick') or 0))
             if key == 'tempo':
-                bpm = float(e.get('bpm') or 120.0)
+                if 'bpm' not in e:
+                    raise ValueError('tempo entry needs bpm')
+                bpm = float(e['bpm'])
                 if bpm <= 0:
                     raise ValueError('tempo must be > 0')
-                msg = mido.MetaMessage('set_tempo', tempo=int(round(60e6 / bpm)), time=0)
+                msg = mido.MetaMessage('set_tempo', tempo=round(60e6 / bpm), time=0)
             elif key == 'time_signatures':
-                num = max(1, int(e.get('numerator') or 4))
-                den = max(1, int(e.get('denominator') or 4))
+                if 'numerator' not in e or 'denominator' not in e:
+                    raise ValueError('time_signature entry needs numerator and denominator')
+                num = int(e['numerator'])
+                den = int(e['denominator'])
+                if num <= 0 or den <= 0:
+                    raise ValueError('time_signature numerator/denominator must be > 0')
                 msg = mido.MetaMessage('time_signature', numerator=num,
                                        denominator=den, time=0)
             elif key == 'markers':
-                msg = mido.MetaMessage('marker', text=str(e.get('text') or '')[:120],
-                                       time=0)
+                if not isinstance(e.get('text'), str):
+                    raise ValueError('marker entry needs a text string')
+                msg = mido.MetaMessage('marker', text=e['text'][:120], time=0)
             else:
-                fifth = max(-7, min(7, int(e.get('fifths') if e.get('fifths') is not None
-                                           else 0)))
-                name = _KEY_BY_FIFTHS[fifth + 7]
+                if type(e.get('fifths')) is not int or not -7 <= e['fifths'] <= 7:
+                    raise ValueError('key_signature fifths must be an integer in -7..7')
+                name = _KEY_BY_FIFTHS[e['fifths'] + 7]
                 msg = mido.MetaMessage('key_signature', key=name, time=0)
             host_flat.append([tick, msg])
             applied += 1
@@ -302,41 +387,58 @@ def save_patch(src, patch, out_path) -> dict:
     The source is never opened for writing. On any validation error nothing is
     written — a half-saved file would silently lose the human's edits.
     """
-    raw, counts = prepare_patch(Path(src).read_bytes(), patch)
-    return write_new_midi(out_path, raw, counts)
+    raw, counts, id_changes = prepare_patch(Path(src).read_bytes(), patch)
+    res = write_new_midi(out_path, raw, counts)
+    res.update(id_changes)
+    return res
 
 
-def prepare_patch(source: bytes, patch: dict) -> tuple[bytes, dict]:
-    """Validate and serialize without opening any output path."""
+def prepare_patch(source: bytes, patch: dict) -> tuple[bytes, dict, dict]:
+    """Validate and serialize without opening any output path.
+
+    Returns ``(raw_bytes, counts, id_changes)``.  ``id_changes`` is
+    ``{'id_map': {old_id: new_id}, 'added_ids': [...], 'deleted_ids': [...]}``
+    so a caller that keeps note-keyed state (a sample sidecar) can migrate it
+    in the same request.  Apply ``deleted_ids`` first, then ``id_map``.
+    """
     p = _normalize_patch(patch)
     mid = mido.MidiFile(file=io.BytesIO(source))
     n_tracks = len(mid.tracks)
 
     # --- index every note in the file -------------------------------
+    # One pairing rule for reader and writer (scan_track), so there is nothing
+    # left to cross-check: an id that exists here is the same note the browser
+    # sees.  The former "overlap ambiguously" refusal existed only to hide the
+    # two parsers disagreeing; with a single rule it would reject notes that are
+    # perfectly editable, so it is gone (DESIGN §2.3).
     index: dict[str, tuple[int, int, int | None, int, int, int, int]] = {}
     flat_by_track: dict[int, list[list]] = {}
+    token_by_index: dict[int, dict[int, str]] = {}
+    token_by_msg: dict[int, object] = {}
     for ti, tr in enumerate(mid.tracks):
-        recs, _ = _scan(tr, ti)
-        for st, on_idx, end, off_idx, ch, pitch, vel in recs:
-            index[f'{ti}:{on_idx}'] = (ti, on_idx, off_idx, st, end, pitch, vel)
-        flat_by_track[ti] = _flatten(tr)
+        flat = _flatten(tr)
+        flat_by_track[ti] = flat
+        token_by_index[ti] = {}
+        recs, _ = scan_track(tr, ti)
+        for r in recs:
+            nid = note_id(ti, r['start_tick'], r['pitch'], r['channel'],
+                          r['occurrence'])
+            index[nid] = (ti, r['on_index'], r['off_index'], r['start_tick'],
+                          r['end_tick'], r['pitch'], r['velocity'])
+            token_by_index[ti][r['on_index']] = nid
+            # _flatten copies messages, so tag the copy the writer will move.
+            token_by_msg[id(flat[r['on_index']][1])] = nid
+
+    pairs: dict[int, int] = {}
+    for ti, on_idx, off_idx, *_rest in index.values():
+        if off_idx is not None:
+            on_id = id(flat_by_track[ti][on_idx][1])
+            off_id = id(flat_by_track[ti][off_idx][1])
+            pairs[on_id] = off_id
+            pairs[off_id] = on_id
 
     ids_to_check = [str(e['id']) for e in p['updates']] + list(p['deletes'])
     unknown = [i for i in ids_to_check if i not in index]
-    if not unknown and ids_to_check:
-        # Refuse IDs where the browser parser and writer pair overlapping
-        # same-pitch note events differently, including the later note whose
-        # individual start/end happens to match both parsers.
-        from . import midi as midi_parser
-        parsed = midi_parser.document(mid)
-        expected = {n[4]: (n[5], n[5] + n[6])
-                    for t in parsed['tracks'] for n in t['notes']}
-        overlap_ids = _overlapping_note_ids(mid)
-        ambiguous = [nid for nid in ids_to_check
-                     if nid in overlap_ids or nid not in expected
-                     or expected[nid] != (index[nid][3], index[nid][4])]
-        if ambiguous:
-            raise ValueError(f'{len(ambiguous)} note id(s) overlap ambiguously; refusing to alter them')
     if unknown:
         raise ValueError(f'{len(unknown)} note id(s) not in this MIDI '
                          f'(e.g., {", ".join(unknown[:5])}); refusing to save a partial file')
@@ -349,7 +451,8 @@ def prepare_patch(source: bytes, patch: dict) -> tuple[bytes, dict]:
     # using those indices before any operation that removes/reorders events.
     moved_ons: set[int] = set()
     moved_offs: set[int] = set()
-    edited_tracks = _apply_notes(p, index, flat_by_track, moved_ons, moved_offs)
+    edited_tracks = _apply_notes(p, index, flat_by_track, moved_ons, moved_offs,
+                                 token_by_msg)
 
     # --- track-level edits (rename / instrument / channel / mixer) ---
     touched: set[int] = set()
@@ -402,13 +505,51 @@ def prepare_patch(source: bytes, patch: dict) -> tuple[bytes, dict]:
     meta_count = _apply_meta_edits(p['meta_edits'], flat_by_track)
 
     # --- rebuild -----------------------------------------------------
-    mid.tracks = [tr if flat_by_track[ti] == _flatten(tr) else _pack(flat_by_track[ti], moved_ons, moved_offs)
-                  for ti, tr in enumerate(mid.tracks)]
+    new_tracks = []
+    token_at_by_track: dict[int, dict[int, object]] = {}
+    for ti, tr in enumerate(mid.tracks):
+        if flat_by_track[ti] == _flatten(tr):
+            new_tracks.append(tr)
+            token_at_by_track[ti] = dict(token_by_index[ti])
+        else:
+            packed, token_at = _pack(flat_by_track[ti], moved_ons, moved_offs,
+                                     token_by_msg, pairs)
+            new_tracks.append(packed)
+            token_at_by_track[ti] = token_at
+    mid.tracks = new_tracks
     buf = io.BytesIO()
     mid.save(file=buf)
-    return buf.getvalue(), {**edited_tracks, 'cc_tracks': cc_tracks,
-                           'meta_events': meta_count, 'track_edits': len(touched),
-                           'tracks_touched': len(touched | {int(a['track']) for a in p['adds']})}
+    counts = {**edited_tracks, 'cc_tracks': cc_tracks,
+              'meta_events': meta_count, 'track_edits': len(touched),
+              'tracks_touched': len(touched | {int(a['track']) for a in p['adds']})}
+    return buf.getvalue(), counts, _id_changes(mid, token_at_by_track, index)
+
+
+def _id_changes(mid, token_at_by_track, previous_index):
+    """Old id -> new id, plus the notes that appeared or disappeared.
+
+    Identity comes from the token attached to each note-on, never from
+    attribute matching: two notes with the same (track, start, pitch, channel)
+    differ only by occurrence, and a deleted twin shifts the survivor's id.
+    """
+    id_map: dict[str, str] = {}
+    added: dict[int, str] = {}
+    for ti, tr in enumerate(mid.tracks):
+        recs, _ = scan_track(tr, ti)
+        lookup = token_at_by_track.get(ti, {})
+        for r in recs:
+            nid = note_id(ti, r['start_tick'], r['pitch'], r['channel'],
+                          r['occurrence'])
+            tok = lookup.get(r['on_index'])
+            if tok is None:
+                continue
+            if isinstance(tok, tuple):
+                added[int(tok[1])] = nid
+            else:
+                id_map[str(tok)] = nid
+    return {'id_map': id_map,
+            'added_ids': [added[i] for i in sorted(added)],
+            'deleted_ids': [old for old in previous_index if old not in id_map]}
 
 
 def write_new_midi(out_path, raw: bytes, counts: dict) -> dict:
@@ -426,7 +567,7 @@ def write_new_midi(out_path, raw: bytes, counts: dict) -> dict:
     return {'ok': True, 'path': str(out_path), 'bytes': len(raw), **counts}
 
 
-def _apply_notes(p, index, flat_by_track, moved_ons, moved_offs):
+def _apply_notes(p, index, flat_by_track, moved_ons, moved_offs, token_by_msg=None):
     # Project the final note-event set before mutation. Include every update,
     # delete, add, and track-channel rewrite so validation is order-independent
     # and matches the writer's eventual channel/pitch/tick values.
@@ -456,7 +597,12 @@ def _apply_notes(p, index, flat_by_track, moved_ons, moved_offs):
         if off_idx is not None:
             replaced[ti].add(off_idx)
         new_start = max(0, int(e.get('start_tick', st)))
-        new_dur = max(1, int(e.get('duration_ticks', max(1, end - st))))
+        if 'duration_ticks' in e:
+            new_dur = max(0, int(e['duration_ticks']))
+        else:
+            new_dur = max(0, end - st)
+        if new_dur == 0 and new_start != st:
+            new_dur = 1   # a moved zero-length note would lose its off in the packer
         new_pitch = max(0, min(127, int(e.get('pitch', old_pitch))))
         channel = final_track_channels.get(ti, m_on.channel)
         planned.append((ti, on_idx, off_idx, channel, new_start,
@@ -559,7 +705,12 @@ def _apply_notes(p, index, flat_by_track, moved_ons, moved_offs):
         if m_on is None:          # deleted in the same patch; update is moot
             continue
         new_start = max(0, int(e.get('start_tick', st)))
-        new_dur = max(1, int(e.get('duration_ticks', max(1, end - st))))
+        if 'duration_ticks' in e:
+            new_dur = max(0, int(e['duration_ticks']))
+        else:
+            new_dur = max(0, end - st)
+        if new_dur == 0 and new_start != st:
+            new_dur = 1   # a moved zero-length note would lose its off in the packer
         new_pitch = max(0, min(127, int(e.get('pitch', pitch))))
         new_vel = int(e.get('velocity', vel))
         m_on.note = new_pitch
@@ -578,7 +729,7 @@ def _apply_notes(p, index, flat_by_track, moved_ons, moved_offs):
 
     # --- adds --------------------------------------------------------
     added = 0
-    for a in p['adds']:
+    for add_idx, a in enumerate(p['adds']):
         ti = int(a['track'])
         ch = int(a.get('channel', _dominant_channel(flat_by_track[ti])))
         ch = max(0, min(15, ch))
@@ -589,6 +740,8 @@ def _apply_notes(p, index, flat_by_track, moved_ons, moved_offs):
         flat = flat_by_track[ti]
         on = mido.Message('note_on', channel=ch, note=pitch, velocity=vel, time=0)
         off = mido.Message('note_off', channel=ch, note=pitch, velocity=0, time=0)
+        if token_by_msg is not None:
+            token_by_msg[id(on)] = ('add', add_idx)
         moved_ons.add(id(on))
         moved_offs.add(id(off))
         flat.extend(([st, on], [st + dur, off]))

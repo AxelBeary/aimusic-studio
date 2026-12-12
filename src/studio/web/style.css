@@ -56,6 +56,10 @@ select{padding:4px 8px;max-width:260px}
 label.vol,label.zoom,label.chk{display:flex;align-items:center;gap:6px;
   font-size:var(--fs-caption);color:var(--sub)}
 label.zoom input{width:96px}
+/* 长曲自动降速提示：弱化但可读，别和滑杆抢注意力。
+   隐藏态由 JS 置空文本，不用 display:none（保持 role=status 的可读性）。
+   复核轨迹：docs/governance/reviews/STUDIO-RESIDUALS__rev-studio__复核报告-r2.md */
+.zoomNote{font-size:var(--fs-micro);color:var(--sel);align-self:center}
 label.chk input{accent-color:var(--accent)}
 .pill{background:var(--panel2);border:1px solid var(--line);border-radius:var(--r-pill);
   padding:2px 10px;font-size:var(--fs-caption);color:var(--sub);white-space:nowrap}
@@ -207,3 +211,46 @@ kbd{background:var(--panel2);border:1px solid var(--line);border-radius:3px;
   background:#1a212c;border:1px solid #2a3444;display:block}
 .drumtbl button.step.on{background:var(--accent);border-color:var(--accent)}
 .drumtbl button.step:hover{border-color:var(--sel)}
+
+/* ── 标记（annotation）：选一段，写一句，交给 agent ── */
+.markerbar{display:flex;gap:4px;margin-bottom:5px}
+.markerbar select{flex:1;min-width:0;font-size:var(--fs-caption);padding:2px 5px}
+.markerbar button{padding:2px 8px;font-size:var(--fs-caption)}
+.marker-composer{display:grid;gap:6px;padding:8px;margin-bottom:6px;
+  border:1px solid var(--sel);border-radius:var(--r-md);background:var(--panel2)}
+.marker-composer[hidden]{display:none}
+.marker-target{font-size:var(--fs-micro);line-height:1.5;color:var(--sub);
+  white-space:pre-wrap;word-break:break-word}
+.marker-target b{color:var(--ink);font-weight:600}
+.marker-composer textarea{min-height:58px;font-size:var(--fs-caption)}
+.marker-composer .row{margin-top:0}
+.marker-composer .row button{font-size:var(--fs-caption);min-height:30px}
+.marker-list{display:flex;flex-direction:column;gap:5px;min-height:44px;
+  max-height:38vh;overflow-y:auto;padding:4px;border:1px solid var(--line);
+  border-radius:var(--r-md);background:#111722}
+.marker-empty{padding:6px;font-size:var(--fs-micro);color:var(--sub)}
+.marker-card{display:grid;gap:4px;padding:6px 7px;cursor:pointer;
+  border:1px solid var(--line);border-left:3px solid var(--line);
+  border-radius:var(--r-sm);background:var(--panel2)}
+.marker-card:hover{border-color:var(--accent)}
+.marker-card.pending{border-left-color:var(--sel)}
+.marker-card.completed{border-left-color:var(--accent)}
+.marker-card.dismissed{opacity:.65;border-left-color:var(--sub)}
+.marker-head{display:flex;align-items:center;gap:6px;flex-wrap:wrap;
+  font-size:var(--fs-caption)}
+.marker-head b{color:var(--ink);font-weight:600}
+.marker-badge{padding:0 6px;border:1px solid var(--line);border-radius:var(--r-pill);
+  font-size:10px;line-height:16px;white-space:nowrap}
+.marker-badge.pending{color:var(--sel);border-color:#665021;background:#2a2416}
+.marker-badge.completed{color:var(--accent);border-color:#1f4a42;background:#14312c}
+.marker-badge.dismissed{color:var(--sub)}
+.marker-ver{margin-left:auto;font-size:10px;color:var(--sub);
+  font-family:ui-monospace,Consolas,monospace}
+.marker-meta{font-size:var(--fs-micro);color:var(--sub);line-height:1.45;
+  word-break:break-word}
+.marker-comment{margin:0;font-size:var(--fs-caption);color:var(--ink);
+  white-space:pre-wrap;word-break:break-word}
+.marker-actions{display:flex;gap:6px;flex-wrap:wrap;margin-top:2px}
+.marker-actions button{min-height:26px;padding:1px 10px;font-size:var(--fs-micro)}
+.marker-actions button.done{border-color:var(--accent);color:var(--accent)}
+.marker-actions button.ignore{border-color:var(--warn);color:var(--warn)}

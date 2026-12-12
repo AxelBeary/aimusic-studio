@@ -126,7 +126,14 @@ def test_note_tick_fields_match_seconds(doc):
             assert n[1] == pytest.approx(n[6] / 960.0, abs=1e-3)
 
 
-def test_overlap_and_unterminated_warn(tmp_path):
+def test_overlap_is_kept_and_unterminated_warns(tmp_path):
+    """Overlapping same-pitch notes are preserved (LIFO), unterminated ones warn.
+
+    Before the single-pairing-rule change the reader truncated the earlier note
+    and reported an 'overlapping' warning, so this file parsed to 2 notes out of
+    3 note_on events.  Now both overlapping notes survive and only the genuinely
+    unterminated one warns.
+    """
     mid = mido.MidiFile(ticks_per_beat=480)
     tr = mido.MidiTrack()
     mid.tracks.append(tr)
@@ -138,9 +145,21 @@ def test_overlap_and_unterminated_warn(tmp_path):
     out = tmp_path / 'warn.mid'
     mid.save(str(out))
     doc = midi.build(out)
-    assert any('overlapping' in w for w in doc['warnings'])
     assert any('unterminated' in w for w in doc['warnings'])
-    assert doc['note_count'] == 2
+    # nothing is dropped: both overlapping 60s plus the hanging 64
+    assert doc['note_count'] == 3
+    notes = doc['tracks'][0]['notes']
+    assert sorted(n[2] for n in notes) == [60, 60, 64]
+    # Absolute ticks here are 0 / 120 / 240 / 240: only ONE note_off exists, so
+    # LIFO closes the later onset (120) at 240 and leaves the earlier one (0)
+    # to be closed by the end of the track, also at 240.
+    sixty = sorted((n[5], n[6]) for n in notes if n[2] == 60)
+    assert sixty == [(0, 240), (120, 120)]
+    # the hanging 64 has no note_off, so it ends at the track's last tick
+    hanging = next(n for n in notes if n[2] == 64)
+    assert hanging[5] == 240 and hanging[6] == 0
+    # ids are distinct even though two notes share pitch and channel
+    assert len({n[4] for n in notes}) == 3
 
 
 def test_empty_midi_is_safe(tmp_path):

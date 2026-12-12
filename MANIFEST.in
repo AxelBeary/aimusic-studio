@@ -1,0 +1,2 @@
+include CHANGELOG.md docs/*.md docs/*.png
+recursive-include src/studio/tests *.py *.mjs

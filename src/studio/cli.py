@@ -28,6 +28,7 @@ Every write goes to a NEW file under `<data>/edits` unless --out says otherwise.
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import json
 import os
 import sys
@@ -36,7 +37,7 @@ import time
 from pathlib import Path
 from uuid import uuid4
 
-from . import __version__, library
+from . import __version__, library, ops
 from .config import resolve
 
 
@@ -107,7 +108,7 @@ def cmd_open(args):
         print(f'No .mid files under {paths.root}', file=sys.stderr)
         print('Pass --root <dir> or --midi <file.mid>', file=sys.stderr)
         return 2
-    url, fresh, client = room.open_window(
+    url, fresh, _ = room.open_window(
         paths, say=args.say, browser=not args.no_browser)
     print(f'Window ready: {url}')
     print(f'  {len(pieces)} piece(s) · {"new server" if fresh else "reused server"}')
@@ -298,10 +299,7 @@ def cmd_apply(args):
     filters = _filters(args)
     before = eng.select(piece, **filters)
     if args.dry_run:
-        after = __import__('studio.ops', fromlist=['ops']).apply(before, args.op, **params)
-        from . import ops
-        patch = ops.diff(before, __import__('studio.transform', fromlist=['t']).apply_op(
-            args.op, before, **params))
+        patch = ops.diff(before, ops.apply(before, args.op, **params))
         print(json.dumps({'piece': piece.id, 'op': args.op,
                           'selected': len(before), 'patch': patch},
                          ensure_ascii=False, indent=2))
@@ -331,6 +329,52 @@ def cmd_delete(args):
     print(json.dumps(res, ensure_ascii=False, indent=2))
     return 0
 
+
+def cmd_samples(args):
+    eng = _engine(args)
+    try:
+        return _samples_action(eng, args)
+    except (ValueError, FileNotFoundError, KeyError) as exc:
+        raise SystemExit(str(exc))   # one line, no traceback
+
+
+def _samples_action(eng, args):
+    piece = eng.find(args.piece)
+    if args.action == 'list':
+        print(json.dumps({'piece': piece.id, 'bindings': eng.sample_bindings(piece)},
+                         ensure_ascii=False, indent=2))
+        return 0
+    if args.action == 'track-list':
+        print(json.dumps({'piece': piece.id, 'bindings': eng.track_bindings(piece)},
+                         ensure_ascii=False, indent=2))
+        return 0
+    if args.action in ('bind-track', 'unbind-track'):
+        if not isinstance(args.track, int):
+            raise SystemExit('--track is required for bind-track/unbind-track')
+        if args.action == 'unbind-track':
+            res = eng.unbind_track_sample(piece, args.track)
+        else:
+            if not args.source:
+                raise SystemExit('--source is required for bind-track')
+            res = eng.bind_track_sample(piece, args.track, args.source,
+                                        gain=args.gain,
+                                        root_pitch=args.root_pitch,
+                                        loop=args.loop)
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return 0
+    if not args.note:
+        raise SystemExit('--note is required for bind/unbind')
+    if args.action == 'bind':
+        if not args.source:
+            raise SystemExit('--source is required for bind')
+        res = eng.bind_sample(piece, args.note, args.source,
+                              gain=args.gain,
+                              pitch_shift_semitones=args.shift,
+                              offset_sec=args.offset, loop=args.loop)
+    else:
+        res = eng.unbind_sample(piece, args.note)
+    print(json.dumps(res, ensure_ascii=False, indent=2))
+    return 0
 
 def cmd_set_track(args):
     eng = _engine(args)
@@ -414,17 +458,16 @@ def cmd_offset(args):
 def cmd_mcp(args):
     from . import mcp_server
     mcp_server._ENGINE = _engine(args)
-    return mcp_server.main()
+    return mcp_server.main(review_only=args.review_only)
 
 
 def cmd_check(args):
     paths, pieces = _pieces(args)
     print(f'aimusic-studio {__version__}')
     print(f'  python      : {sys.version.split()[0]}')
-    try:
-        import mido
+    if importlib.util.find_spec('mido') is not None:
         print('  mido        : installed')
-    except ImportError:
+    else:
         print('  mido        : MISSING  ->  pip install mido')
     try:
         from . import align
@@ -567,6 +610,21 @@ def main(argv=None):
     p.add_argument('--out-dir')
     p.set_defaults(f=cmd_set_track)
 
+    p = _sub('samples', help='list / bind / remove note-keyed samples')
+    p.add_argument('action', choices=['list', 'bind', 'unbind',
+                                      'track-list', 'bind-track', 'unbind-track'])
+    p.add_argument('piece')
+    p.add_argument('--note', help='note id for bind/unbind')
+    p.add_argument('--track', type=int, help='track index for track-* actions')
+    p.add_argument('--source', help='path relative to the music root (bind only)')
+    p.add_argument('--gain', type=float, default=1.0)
+    p.add_argument('--shift', type=int, default=0,
+                   help='pitch_shift_semitones')
+    p.add_argument('--offset', type=float, default=0.0, help='offset_sec')
+    p.add_argument('--root-pitch', dest='root_pitch', type=int, default=60,
+                   help='track sample root pitch (default 60)')
+    p.add_argument('--loop', action='store_true')
+    p.set_defaults(f=cmd_samples)
     p = _sub('cc', help='replace one CC / pitch-bend lane and write a new MIDI')
     p.add_argument('piece')
     p.add_argument('--track', type=int, required=True)
@@ -603,6 +661,8 @@ def main(argv=None):
     p.set_defaults(f=cmd_offset)
 
     p = _sub('mcp', help='run as an MCP stdio server')
+    p.add_argument('--review-only', action='store_true',
+                   help='offer reading, chat and proposals without direct save or export tools')
     p.set_defaults(f=cmd_mcp)
 
     p = _sub('check', help='diagnose the environment')

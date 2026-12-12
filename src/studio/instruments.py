@@ -9,9 +9,15 @@ Values are General MIDI Level 1 (programs are 0-based, as in the MIDI spec).
 from __future__ import annotations
 
 __all__ = [
-    'GM_PROGRAMS', 'GM_CATEGORIES', 'DRUM_NAMES',
-    'program_name', 'program_category', 'is_drum_channel', 'drum_name',
-    'channel_hint', 'instrument_label',
+    'DRUM_NAMES',
+    'GM_CATEGORIES',
+    'GM_PROGRAMS',
+    'channel_hint',
+    'drum_name',
+    'instrument_label',
+    'is_drum_channel',
+    'program_category',
+    'program_name',
 ]
 
 # 16 families of 8 programs, in spec order.

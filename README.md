@@ -11,11 +11,8 @@ layer, and a two-way channel so it knows what you just changed.
 ![grand staff notation view](docs/score.png)
 
 ```bash
-# straight from GitHub (works now)
-pip install "git+https://github.com/AxelBeary/aimusic-studio"
-
-# or, once it is on PyPI:
-pip install aimusic-studio
+# From the extracted source package, or the product repository
+python -m pip install .
 
 aimusic-studio --root ./music-project
 ```
@@ -128,7 +125,7 @@ scale velocity · swing 50%/100% · snap to scale · insert/delete a time range
 
 ### Agent integration
 - same operation layer behind the browser, the CLI and MCP
-- 24 MCP tools (act + read + hear + propose / check a decision)
+- MCP tools for selections, annotations, analysis, musical checks and reviewable edits
 - a chat pane in the window, for when you want to work full-screen
 
 ### Co-writing: propose first, you approve
@@ -147,15 +144,17 @@ render of your instrument or effects. Proposals are held for the lifetime of the
 local server process; restarting Studio clears unreviewed proposals. The loopback
 HTTP review endpoint is a collaboration UX, **not an OS security boundary**: a
 process already running as your local user can access or forge local requests.
-Existing direct MCP/CLI save-as tools remain available for an explicitly requested
-immediate copy; they still never overwrite the source.
+For co-writing, start MCP with `--review-only`. This limits that connection to
+inspection, communication and proposals. Omitting the flag retains direct save,
+sample binding and export tools for trusted automation. CLI and browser actions
+are independent of this setting.
 
 ---
 
 ## Install
 
 ```bash
-pip install aimusic-studio
+python -m pip install ./aimusic_studio-0.7.0-py3-none-any.whl
 
 # optional: rendered preview needs FluidSynth + a SoundFont
 export AIMUSIC_SOUNDFONT=/path/to/GM.sf2
@@ -226,6 +225,15 @@ aimusic-studio apply song --op swing --param grid_ticks=120 --param strength=0.6
 
 ### MCP (any host)
 
+Point your agent and browser at the same music folder. The model runs in your
+MCP host. Studio does not bundle a model. Your host may send score data to its
+provider, so check its data settings before opening private music.
+
+Try “Soften the first note of this phrase. Explain why, submit a proposal and
+wait for my decision.” The agent can read the selection, inspect saved notes,
+propose a velocity change, then check the approved version with run_tests.
+Review mode leaves the final save to you. See [the walkthrough](docs/CO-WRITING.md).
+
 **DSH** — edit `~/.dsh/profiles/desktop/cordis.patch.yml`:
 
 ```yaml
@@ -237,7 +245,7 @@ aimusic-studio apply song --op swing --param grid_ticks=120 --param strength=0.6
         serverName: aimusic
         transport: stdio
         command: "python"
-        args: ["-m", "studio.cli", "mcp", "--root", "D:/music"]
+        args: ["-m", "studio.cli", "mcp", "--review-only", "--root", "D:/music"]
         toolCallTimeoutMs: 300000
         startupTimeoutMs: 60000
         failOnStartupError: false
@@ -249,7 +257,7 @@ existing entry — it will silently never mount.
 **Claude Code**
 
 ```bash
-claude mcp add aimusic -- python -m studio.cli mcp --root D:/music
+claude mcp add aimusic -- python -m studio.cli mcp --review-only --root D:/music
 ```
 
 **opencode** — `opencode.json`, V2 shape:
@@ -257,11 +265,13 @@ claude mcp add aimusic -- python -m studio.cli mcp --root D:/music
 ```json
 { "mcp": { "servers": { "aimusic": {
   "type": "local",
-  "command": ["python", "-m", "studio.cli", "mcp", "--root", "D:/music"]
+  "command": ["python", "-m", "studio.cli", "mcp", "--review-only", "--root", "D:/music"]
 } } } }
 ```
 
 ### MCP tools
+
+This table covers the full connection. With `--review-only`, use the tools listed by your host for that session.
 
 | Tool | Purpose |
 |---|---|
@@ -269,7 +279,11 @@ claude mcp add aimusic -- python -m studio.cli mcp --root D:/music
 | `say` / `listen` | talk into the chat pane / block until the human speaks |
 | `show_piece` / `list_pieces` | switch / enumerate |
 | `get_piece` | tracks, instruments, counts, warnings |
-| `read_notes` | notes as JSON with filters |
+| `read_notes` | filtered notes, piece ID and base revision |
+| `propose_patch` / `proposal_status` | request review and read the decision |
+| `analyze` / `run_tests` | measure a score and check musical assertions |
+| `annotation` | create or update a musical annotation |
+| `list_annotations` / `annotation_context` | read annotations and their context |
 | `list_ops` / `list_instruments` | discoverable vocabulary |
 | `apply_op` | transform selected notes → new file |
 | `add_notes` / `delete_notes` | note-level writes → new file |
@@ -283,6 +297,9 @@ claude mcp add aimusic -- python -m studio.cli mcp --root D:/music
 | `render_stems` | per-track WAVs + mixdown |
 | `offset` | audio ↔ MIDI alignment in seconds |
 | `quick_preview` | render a preview WAV |
+| `bind_sample` / `list_sample_bindings` / `unbind_sample` | note-keyed sample bindings (path is relative to the music root) |
+| `bind_track_sample` / `list_track_samples` / `unbind_track_sample` | whole-track sampler (root_pitch relative pitch) |
+| `sample_info` | sample metadata for agents that cannot hear audio |
 
 ---
 
@@ -393,10 +410,9 @@ recompute deltas. There is a regression test for exactly this.
 ## Development
 
 ```bash
-pip install -e .[dev]
-python -m pytest tests/ -q          # python side, no browser needed
-node --check web/app.js             # JS syntax
-node tools/e2e.mjs "$STUDIO_URL"   # set to the local Studio URL (needs msedge)
+python -m pip install -e ".[dev]"
+python -m pytest -q                 # from the product repository
+node --check src/studio/web/app.js  # JS syntax in the product repository
 ```
 
 ## Safety

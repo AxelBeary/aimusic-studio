@@ -3,8 +3,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-from studio.transform import (delete_time, insert_time,  # noqa: E402
-                              swing)
+from studio.transform import delete_time, insert_time, swing  # noqa: E402
 
 
 def n(pitch, start, dur=120, vel=90, tr=0, nid='x'):

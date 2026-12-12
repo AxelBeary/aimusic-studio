@@ -29,6 +29,10 @@
   <div class="bar sub">
     <label class="zoom"><span>横向</span><input id="zoomX" type="range" min="4" max="400" value="36"></label>
     <label class="zoom"><span>纵向</span><input id="zoomY" type="range" min="4" max="26" value="11"></label>
+    <!-- 长曲自动降 pps 时这里显示真实值（role=status 让读屏也能听到）。
+         文案由 app.js layout() 写，ppsCapped=false 时必须清空。
+         复核轨迹：docs/governance/reviews/STUDIO-RESIDUALS__rev-studio__复核报告-r2.md -->
+    <span id="zoomNote" class="zoomNote" role="status" aria-live="polite"></span>
     <button id="btnFit" title="整曲铺满（F）">铺满</button>
     <label class="zoom"><span>网格</span>
       <select id="snap">
@@ -90,6 +94,10 @@
     <button id="btnPasteNotes" title="粘贴到播放头（Ctrl+V）">粘贴</button>
     <button id="btnDupNotes" title="原地重复一份（Ctrl+D）">重复</button>
     <button id="btnDelNotes" title="删除选中音符（Delete）">删除</button>
+    <button id="btnSample" title="给选中音符绑定/移除采样（sidecar）">采样…</button>
+    <button id="btnTrackSample" title="给整条轨绑定采样（按 root pitch 变调）">轨采样…</button>
+    <button id="btnImportAudio" title="导入音频到 music root/samples（也可直接拖进来）">导入音频</button>
+    <input id="audioFile" type="file" accept="audio/*" multiple hidden>
     <span class="sep"></span>
     <button id="btnExportMidi" title="把选区切成独立 .mid（Ctrl+E）">导出 MIDI</button>
     <select id="moreOps" title="更多操作：摇摆、乐理、时间段编辑">
@@ -156,6 +164,7 @@
     <button id="btnMeta" title="tempo / 拍号 / 标记 编辑">时间/调性</button>
     <button id="btnStems" title="按轨渲染 WAV + 混缩">分轨</button>
     <button id="btnVersions" title="这份曲子的另存版本历史">版本</button>
+    <button id="btnMark" title="给选中音符 / 时间区间加一条标记（Shift+M）">✎ 标记</button>
   </div>
 </header>
 
@@ -211,6 +220,26 @@
   <div id="selBox" class="selbox">在卷帘上<strong>拖框</strong>圈选，或用 <kbd>Shift</kbd>+拖追加；双击空白处加音符。</div>
   <div id="noteList" class="notelist"></div>
 
+  <h2>标记 <small id="markerCount">（0）</small></h2>
+  <div class="markerbar">
+    <select id="markerFilter" title="筛选标记">
+      <option value="pending" selected>待处理</option>
+      <option value="">全部</option>
+      <option value="completed">已完成</option>
+      <option value="dismissed">已忽略</option>
+    </select>
+    <button id="btnMarkerRefresh" title="重新读取这份曲子的标记">⟳</button>
+  </div>
+  <div id="markerComposer" class="marker-composer" hidden>
+    <div id="markerTarget" class="marker-target"></div>
+    <textarea id="markerText" rows="3" maxlength="4000"
+      placeholder="这条标记想让 AI 做什么？例如：这一小节的和弦太闷，换个更亮的排列"></textarea>
+    <div class="row">
+      <button id="btnMarkerSubmit" class="primary">提交标记</button>
+      <button id="btnMarkerCancel">取消</button>
+    </div>
+  </div>
+  <div id="markerList" class="marker-list"></div>
   <h2>给 AI 的指令</h2>
   <textarea id="note" rows="4" placeholder="例：把这一段的和声换成 IV–V–vi；低音太闷，抬一个八度；这里加一层弦乐垫"></textarea>
   <button id="btnBrief" class="primary wide">生成派工单</button>
@@ -224,6 +253,7 @@
 <div id="hint" class="hint"></div>
 <audio id="audio" preload="auto"></audio>
 
+<datalist id="smpList"></datalist>
 <div id="dlg" class="modal" hidden>
   <div class="modalbox">
     <h2><span id="dlgTitle"></span><button id="dlgClose" class="close">×</button></h2>

@@ -10,12 +10,49 @@ opened for writing, no matter which face asked.
 """
 from __future__ import annotations
 
-from uuid import uuid4
+import time
 from pathlib import Path
+from uuid import uuid4
 
-from . import library, midi, ops, project
+from . import library, midi, ops, project, samples
 from .config import Paths
 from .edit import save_patch
+
+
+class ConflictError(RuntimeError):
+    """The source MIDI changed after the caller read its base revision."""
+
+
+def file_rev(path: Path) -> str:
+    """Cheap optimistic-lock token: mtime + size, same as the HTTP server."""
+    try:
+        st = Path(path).stat()
+        return f'{st.st_mtime_ns}:{st.st_size}'
+    except OSError:
+        return '0:0'
+
+
+def _check_base(piece, base: str | None) -> None:
+    """Raise ConflictError unless `base` matches the source on disk.
+
+    `base` is either the mtime:size revision or the SHA-256 digest of the
+    source MIDI. The CLI and MCP faces call the same engine write methods as
+    the HTTP server, so the check has to live here: otherwise an agent
+    holding a stale read would silently overwrite the human's newer edit.
+    """
+    if not base:
+        return
+    import hashlib
+    rev = file_rev(piece.midi)
+    try:
+        source = piece.midi.read_bytes()
+    except FileNotFoundError as error:
+        raise ConflictError('source MIDI is no longer available') from error
+    if file_rev(piece.midi) != rev:
+        raise ConflictError(f'{piece.midi.name} changed while it was being read')
+    if base not in (rev, hashlib.sha256(source).hexdigest()):
+        raise ConflictError(f'{piece.midi.name} changed on disk since it was read; '
+                            'read it again before writing')
 
 
 def _safe(name: str) -> str:
@@ -77,6 +114,36 @@ class Engine:
         return midi.build(piece.midi)
 
     # ---- reading ----
+    def source(self, piece, base: str | None = None) -> bytes:
+        """Source MIDI bytes, after checking `base` when one is given."""
+        if isinstance(piece, str):
+            piece = self.find(piece)
+        _check_base(piece, base)
+        return piece.midi.read_bytes()
+
+    def revision(self, piece) -> str:
+        """SHA-256 of the source MIDI: the strong base a write must echo."""
+        import hashlib
+        return hashlib.sha256(self.source(piece)).hexdigest()
+
+    def snapshot(self, piece) -> tuple[dict, str]:
+        """Parse one piece and return (document, SHA-256) for the same bytes.
+
+        Reading and hashing the identical bytes is the whole point: a client
+        that guesses the revision from a separate stat() can be fooled by a
+        write landing between the two calls.
+        """
+        import hashlib
+        import io
+
+        import mido
+        if isinstance(piece, str):
+            piece = self.find(piece)
+        source = piece.midi.read_bytes()
+        doc = midi.document(mido.MidiFile(file=io.BytesIO(source)))
+        doc.update({'id': piece.id, 'title': piece.title})
+        return doc, hashlib.sha256(source).hexdigest()
+
     def select(self, piece, **filters) -> list[dict]:
         doc = self.doc(piece)
         return ops.select(doc, **filters)
@@ -87,6 +154,86 @@ class Engine:
         doc = midi.build(piece.midi)
         return summarize(doc, piece.id, piece.title, piece.audio is not None)
 
+    def analyze(self, piece, *, measure_ticks: int | None = None,
+                root: int | None = None, mode: str = 'major') -> dict:
+        """Objective music metrics for one piece (drums excluded, see metrics.py)."""
+        from . import metrics
+        return metrics.analyze(self.doc(piece), measure_ticks=measure_ticks,
+                               root=root, mode=mode)
+
+    def run_tests(self, piece, script: str) -> dict:
+        """Run declarative assertions; per-line rows plus a summary."""
+        from . import song_tests
+        rows = song_tests.run(self.doc(piece), script)
+        return {'results': rows, 'summary': song_tests.summarize(rows)}
+
+
+    # ---- sample bindings (project sidecar) ----
+    def sample_bindings(self, piece) -> dict:
+        if isinstance(piece, str):
+            piece = self.find(piece)
+        return project.load_bindings(self.paths.data, piece.id)
+
+    def bind_sample(self, piece, note_id: str, source: str, **opts) -> dict:
+        if isinstance(piece, str):
+            piece = self.find(piece)
+        note_id = str(note_id or '')
+        ids = {n[4] for t in midi.build(piece.midi)['tracks'] for n in t['notes']}
+        if note_id not in ids:
+            raise ValueError('note id is not in this piece')
+        body = {'source': source, **opts}
+        spec = samples.normalize_binding(self.paths.root, body)
+        bindings = project.load_bindings(self.paths.data, piece.id)
+        bindings[note_id] = spec
+        project.save_bindings(self.paths.data, piece.id, bindings)
+        return {'ok': True, 'piece': piece.id, 'note_id': note_id, 'binding': spec}
+
+    def unbind_sample(self, piece, note_id: str) -> dict:
+        if isinstance(piece, str):
+            piece = self.find(piece)
+        note_id = str(note_id or '')
+        bindings = project.load_bindings(self.paths.data, piece.id)
+        if note_id not in bindings:
+            return {'ok': True, 'piece': piece.id, 'note_id': note_id, 'removed': False}
+        bindings.pop(note_id)
+        project.save_bindings(self.paths.data, piece.id, bindings)
+        return {'ok': True, 'piece': piece.id, 'note_id': note_id, 'removed': True}
+
+
+    def track_bindings(self, piece) -> dict:
+        if isinstance(piece, str):
+            piece = self.find(piece)
+        return project.load_track_bindings(self.paths.data, piece.id)
+
+    def bind_track_sample(self, piece, track: int, source: str, **opts) -> dict:
+        if isinstance(piece, str):
+            piece = self.find(piece)
+        if type(track) is not int:
+            raise ValueError('track must be an integer')
+        ids = {t['index'] for t in midi.build(piece.midi)['tracks']}
+        if track not in ids:
+            raise ValueError('track index is not in this piece')
+        spec = samples.normalize_track_binding(self.paths.root,
+                                               {'source': source, **opts})
+        key = str(track)
+        bindings = project.load_track_bindings(self.paths.data, piece.id)
+        bindings[key] = spec
+        project.save_track_bindings(self.paths.data, piece.id, bindings)
+        return {'ok': True, 'piece': piece.id, 'track': track, 'binding': spec}
+
+    def unbind_track_sample(self, piece, track: int) -> dict:
+        if isinstance(piece, str):
+            piece = self.find(piece)
+        if type(track) is not int:
+            raise ValueError('track must be an integer')
+        key = str(track)
+        bindings = project.load_track_bindings(self.paths.data, piece.id)
+        if key not in bindings:
+            return {'ok': True, 'piece': piece.id, 'track': track, 'removed': False}
+        bindings.pop(key)
+        project.save_track_bindings(self.paths.data, piece.id, bindings)
+        return {'ok': True, 'piece': piece.id, 'track': track, 'removed': True}
+
     # ---- writing ----
     def _out(self, piece, tag: str, out: str | None, out_dir: str | None) -> Path:
         if out:
@@ -96,9 +243,10 @@ class Engine:
 
     def transform(self, piece, op: str, params: dict | None = None,
                   filters: dict | None = None, *, out: str | None = None,
-                  out_dir: str | None = None) -> dict:
+                  out_dir: str | None = None, base: str | None = None) -> dict:
         if isinstance(piece, str):
             piece = self.find(piece)
+        _check_base(piece, base)
         doc = self.doc(piece)
         before = ops.select(doc, **(filters or {}))
         if not before:
@@ -115,9 +263,10 @@ class Engine:
         return res
 
     def add_notes(self, piece, notes: list[dict], *, out: str | None = None,
-                  out_dir: str | None = None) -> dict:
+                  out_dir: str | None = None, base: str | None = None) -> dict:
         if isinstance(piece, str):
             piece = self.find(piece)
+        _check_base(piece, base)
         if not notes:
             raise ValueError('no notes to add')
         target = self._out(piece, 'add', out, out_dir)
@@ -126,9 +275,10 @@ class Engine:
         return res
 
     def delete_notes(self, piece, ids: list[str], *, out: str | None = None,
-                     out_dir: str | None = None) -> dict:
+                     out_dir: str | None = None, base: str | None = None) -> dict:
         if isinstance(piece, str):
             piece = self.find(piece)
+        _check_base(piece, base)
         if not ids:
             raise ValueError('no ids given')
         target = self._out(piece, 'delete', out, out_dir)
@@ -137,9 +287,11 @@ class Engine:
         return res
 
     def set_track(self, piece, index: int, *, out: str | None = None,
-                  out_dir: str | None = None, **meta) -> dict:
+                  out_dir: str | None = None, base: str | None = None,
+                  **meta) -> dict:
         if isinstance(piece, str):
             piece = self.find(piece)
+        _check_base(piece, base)
         edit = {'index': int(index)}
         for k in ('name', 'program', 'channel', 'volume', 'pan'):
             if k in meta and meta[k] is not None:
@@ -152,9 +304,10 @@ class Engine:
         return res
 
     def patch(self, piece, patch: dict, *, out: str | None = None,
-              out_dir: str | None = None) -> dict:
+              out_dir: str | None = None, base: str | None = None) -> dict:
         if isinstance(piece, str):
             piece = self.find(piece)
+        _check_base(piece, base)
         target = self._out(piece, 'patch', out, out_dir)
         res = save_patch(piece.midi, patch, target)
         res.update({'source': str(piece.midi), 'source_untouched': True})
@@ -163,9 +316,11 @@ class Engine:
 
     # ---- controller lanes / file-wide meta / project history ----
     def set_cc(self, piece, index: int, controller, points: list,
-               *, out: str | None = None, out_dir: str | None = None) -> dict:
+               *, out: str | None = None, out_dir: str | None = None,
+               base: str | None = None) -> dict:
         if isinstance(piece, str):
             piece = self.find(piece)
+        _check_base(piece, base)
         target = self._out(piece, 'cc', out, out_dir)
         res = save_patch(piece.midi, {'cc_edits': [{
             'index': int(index), 'controller': controller,
@@ -174,9 +329,10 @@ class Engine:
         return res
 
     def edit_meta(self, piece, meta: dict, *, out: str | None = None,
-                  out_dir: str | None = None) -> dict:
+                  out_dir: str | None = None, base: str | None = None) -> dict:
         if isinstance(piece, str):
             piece = self.find(piece)
+        _check_base(piece, base)
         if not meta:
             raise ValueError('meta must contain tempo / time_signatures / markers')
         target = self._out(piece, 'meta', out, out_dir)
@@ -202,10 +358,12 @@ class Engine:
         return res
 
     # ---- audio offset ----
-    def offset(self, piece, force: bool = False) -> dict:
+    def offset(self, piece, force: bool = False, *,
+               base: str | None = None) -> dict:
         from . import align
         if isinstance(piece, str):
             piece = self.find(piece)
+        _check_base(piece, base)
         cached = align.load_offsets(self.paths.data).get(piece.id)
         if isinstance(cached, (int, float)) and not isinstance(cached, bool):
             cached = {'ok': True, 'offset': float(cached), 'confidence': 1.0,

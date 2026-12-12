@@ -49,8 +49,13 @@ except Exception:  # pragma: no cover - tests exercise the fallback directly
     _np = None
 
 __all__ = [
-    'available', 'midi_onsets', 'audio_mono', 'onset_envelope',
-    'estimate_offset', 'save_offsets', 'load_offsets',
+    'audio_mono',
+    'available',
+    'estimate_offset',
+    'load_offsets',
+    'midi_onsets',
+    'onset_envelope',
+    'save_offsets',
 ]
 
 _WAV_SUFFIXES = ('.wav', '.wave')
@@ -116,8 +121,7 @@ def _seconds_fn(tempos: list[tuple[int, int]], tpb: int):
 
     def to_seconds(tick: float) -> float:
         i = bisect.bisect_right(ticks, tick) - 1
-        if i < 0:
-            i = 0
+        i = max(i, 0)
         return starts[i] + mido.tick2second(tick - ticks[i], tpb, tempos[i][1])
 
     return to_seconds
@@ -160,8 +164,7 @@ def midi_onsets(midi_path, hop: float = 0.01, tpb: int | None = None):
             tick += msg.time
             if msg.type == 'note_on' and msg.velocity > 0:
                 onsets.append(to_seconds(tick))
-        if tick > end_tick:
-            end_tick = tick
+        end_tick = max(end_tick, tick)
     onsets.sort()
     return onsets, float(to_seconds(end_tick))
 
@@ -284,7 +287,7 @@ def audio_mono(audio_path, hop: float = 0.01):
     mono = _pcm_python(raw, width, channels)
     limit = _PURE_MAX_HOPS / max(float(hop), 1e-3)
     if len(mono) > limit:
-        factor = max(2, int(math.ceil(len(mono) / limit)))
+        factor = max(2, math.ceil(len(mono) / limit))
         mono = _block_mean(mono, factor)
         rate = rate / factor
     return mono, float(rate)
@@ -381,7 +384,7 @@ def onset_envelope(samples, sr, hop: float = 0.01):
         raise ValueError(f'非法 hop：{hop}')
 
     np = _numpy()
-    frame = max(1, int(round(hop * sr)))
+    frame = max(1, round(hop * sr))
     if np is not None:
         data = np.asarray(samples, dtype=float).ravel()
         if data.size == 0:
@@ -401,7 +404,7 @@ def onset_envelope(samples, sr, hop: float = 0.01):
             energy = [math.fsum(v * v for v in data)]
 
     flux = _diff_positive(energy)
-    kernel = _triangular_kernel(max(1, int(round(_SMOOTH_SEC / hop))))
+    kernel = _triangular_kernel(max(1, round(_SMOOTH_SEC / hop)))
     env = _smooth(flux, kernel)
     peak = _max_value(env)
     if peak > 0:
@@ -414,18 +417,18 @@ def onset_envelope(samples, sr, hop: float = 0.01):
 
 def _onset_train(onsets, duration: float, hop: float):
     """MIDI onsets as an envelope-like impulse train on the same hop grid."""
-    length = max(1, int(math.ceil(max(duration, 0.0) / hop)) + 3)
+    length = max(1, math.ceil(max(duration, 0.0) / hop) + 3)
     np = _numpy()
     train = np.zeros(length, dtype=float) if np is not None else [0.0] * length
     for when in onsets:
         position = when / hop
-        low = int(math.floor(position))
+        low = math.floor(position)
         frac = position - low
         if 0 <= low < length:
             train[low] += 1.0 - frac
         if 0 <= low + 1 < length:
             train[low + 1] += frac
-    kernel = _triangular_kernel(max(1, int(round(_SMOOTH_SEC / hop))))
+    kernel = _triangular_kernel(max(1, round(_SMOOTH_SEC / hop)))
     smoothed = _smooth(train, kernel)
     peak = _max_value(smoothed)
     if peak > 0:
@@ -455,7 +458,7 @@ def _xcorr_scores(a, b, lags: list[int]):
     na, nb = len(a), len(b)
     scores = []
     for shift in lags:
-        start = shift if shift > 0 else 0
+        start = max(0, shift)
         stop = min(na, nb + shift)          # index k - shift must stay < nb
         if stop <= start:
             scores.append(0.0)
@@ -473,7 +476,7 @@ def _argmax(values) -> int:
 
 
 def _clamp01(value: float) -> float:
-    return 0.0 if value < 0.0 else 1.0 if value > 1.0 else value
+    return 0.0 if value < 0.0 else min(value, 1.0)
 
 
 def estimate_offset(midi_path, audio_path, *, max_lag: float = 8.0,
@@ -539,7 +542,7 @@ def estimate_offset(midi_path, audio_path, *, max_lag: float = 8.0,
         return result
 
     train = _onset_train(onsets, midi_duration, hop_audio)
-    frames = max(1, int(round(float(max_lag) / hop_audio)))
+    frames = max(1, round(float(max_lag) / hop_audio))
     lags = list(range(-frames, frames + 1))
     scores = _xcorr_scores(env, train, lags)
 
@@ -564,7 +567,7 @@ def estimate_offset(midi_path, audio_path, *, max_lag: float = 8.0,
     offset = (lags[best] + frac) * hop_audio
 
     # Confidence: the peak must clearly beat the best lag outside a guard band.
-    guard = max(2, int(round(0.15 / hop_audio)))
+    guard = max(2, round(0.15 / hop_audio))
     secondary = 0.0
     competitors = 0
     for index, _lag in enumerate(lags):
@@ -572,8 +575,7 @@ def estimate_offset(midi_path, audio_path, *, max_lag: float = 8.0,
             continue
         competitors += 1
         value = float(scores[index])
-        if value > secondary:
-            secondary = value
+        secondary = max(secondary, value)
     if not competitors:
         secondary = 0.0
     ratio = peak / max(secondary, 1e-12)
@@ -666,8 +668,7 @@ def load_offsets(data_dir) -> dict:
         raw = target.read_text(encoding='utf-8')
     except (OSError, UnicodeError):
         return {}
-    if raw.startswith('\ufeff'):
-        raw = raw[1:]
+    raw = raw.removeprefix('\ufeff')
     try:
         document = json.loads(raw)
     except ValueError:

@@ -8,8 +8,10 @@ No I/O, no mido. Pitches are MIDI numbers; C4 = 60.
 """
 from __future__ import annotations
 
-__all__ = ['spell', 'staff_step', 'ledger_lines', 'choose_clef', 'layout',
-           'LETTERS', 'CLEF_BOTTOM', 'STAFF_LINES']
+__all__ = [
+    'LETTERS', 'STAFF_LINES', 'CLEF_BOTTOM',
+    'choose_clef', 'layout', 'ledger_lines', 'spell', 'staff_step',
+]
 
 LETTERS = ['C', 'D', 'E', 'F', 'G', 'A', 'B']
 
@@ -174,8 +176,8 @@ def layout(notes, tpb: int, *, clef: str = 'auto', bars=None,
             'accidental': info['accidental'],
             'name': info['name'],
             'measure': m['index'],
-            'start_div': int(round(beats * divisions)),
-            'dur_div': max(1, int(round(dur_beats * divisions))),
+            'start_div': round(beats * divisions),
+            'dur_div': max(1, round(dur_beats * divisions)),
             'x_beats': round(beats, 4),
             'dur_beats': round(dur_beats, 4),
             'beat': round(beats, 4),

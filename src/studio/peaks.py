@@ -61,16 +61,15 @@ def peaks(path, buckets: int = 1200) -> dict:
 
     source = Path(path)
     if source.suffix.lower() not in _SUFFIXES:
-        result['detail'] = ('unsupported format %s; only .wav'
-                            % (source.suffix or '(none)'))
+        result['detail'] = f'unsupported format {source.suffix or "(none)"}; only .wav'
         return result
     try:
         handle = _wave.open(str(source), 'rb')
     except FileNotFoundError:
-        result['detail'] = 'file not found: %s' % source
+        result['detail'] = f'file not found: {source}'
         return result
     except Exception as exc:
-        result['detail'] = 'not a readable WAV: %s' % exc
+        result['detail'] = f'not a readable WAV: {exc}'
         return result
 
     try:
@@ -82,22 +81,22 @@ def peaks(path, buckets: int = 1200) -> dict:
             result['sr'] = rate
             result['channels'] = channels
             if channels < 1:
-                result['detail'] = 'invalid channel count: %d' % channels
+                result['detail'] = f'invalid channel count: {channels}'
                 return result
             if width not in (1, 2, 3, 4):
-                result['detail'] = 'unsupported sample width: %d bits' % (width * 8)
+                result['detail'] = f'unsupported sample width: {width * 8} bits'
                 return result
             if rate <= 0:
-                result['detail'] = 'invalid sample rate: %d' % rate
+                result['detail'] = f'invalid sample rate: {rate}'
                 return result
             if nframes <= 0:
                 result['detail'] = 'WAV has 0 frames'
                 return result
-            target = want if want < nframes else nframes
+            target = min(nframes, want)
             frames_read, mins, maxs, last = _scan(
                 handle, target, nframes, channels, width)
     except Exception as exc:
-        result['detail'] = 'WAV read failed: %s' % exc
+        result['detail'] = f'WAV read failed: {exc}'
         return result
 
     if frames_read <= 0 or last <= 0:
@@ -108,10 +107,10 @@ def peaks(path, buckets: int = 1200) -> dict:
     result['buckets'] = [[_round(mins[i]), _round(maxs[i])]
                          for i in range(last)]
     result['duration'] = round(frames_read / float(rate), 6)
-    detail = '%d-bit %dch @ %d Hz, %d frames, %d buckets' % (
-        width * 8, channels, rate, frames_read, last)
+    detail = (f'{width * 8}-bit {channels}ch @ {rate} Hz, '
+              f'{frames_read} frames, {last} buckets')
     if frames_read != nframes:
-        detail += ' (header declared %d frames)' % nframes
+        detail += f' (header declared {nframes} frames)'
     result['detail'] = detail
     return result
 
@@ -135,11 +134,9 @@ def _check_buckets(buckets) -> int:
     try:
         want = int(buckets)
     except (TypeError, ValueError):
-        raise ValueError('buckets must be a positive integer, got %r'
-                         % (buckets,)) from None
+        raise ValueError(f'buckets must be a positive integer, got {buckets!r}') from None
     if want <= 0:
-        raise ValueError('buckets must be a positive integer, got %r'
-                         % (buckets,))
+        raise ValueError(f'buckets must be a positive integer, got {buckets!r}')
     return want
 
 
@@ -221,8 +218,7 @@ def _scan(handle, target: int, nframes: int, channels: int, width: int):
             if bucket >= target:
                 bucket = target - 1
             end = ((bucket + 1) * nframes + target - 1) // target - base
-            if end > total:
-                end = total
+            end = min(end, total)
             if end <= pos:               # defensive; cannot happen normally
                 end = pos + 1
             segment = mono[pos:end]
@@ -231,12 +227,9 @@ def _scan(handle, target: int, nframes: int, channels: int, width: int):
                 mins[bucket], maxs[bucket] = low, high
                 seen[bucket] = 1
             else:
-                if low < mins[bucket]:
-                    mins[bucket] = low
-                if high > maxs[bucket]:
-                    maxs[bucket] = high
-            if bucket + 1 > last:
-                last = bucket + 1
+                mins[bucket] = min(mins[bucket], low)
+                maxs[bucket] = max(maxs[bucket], high)
+            last = max(last, bucket + 1)
             pos = end
         frames_read += total
     return frames_read, mins, maxs, last

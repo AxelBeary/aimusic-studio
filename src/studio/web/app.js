@@ -5,12 +5,12 @@
   var $ = function (id) { return document.getElementById(id); };
   var state = {
     pieces: [], doc: null, sel: null, trackOff: {},
-    zoomX: 36, zoomY: 11, pps: 36, rowH: 11,
+    zoomX: 36, zoomY: 11, pps: 36, ppsWanted: 36, rowH: 11,
     pitchLo: 21, pitchHi: 108,
     dragging: null, playT: 0, rafId: null,
     // 编辑
     undo: [], redo: [], dirty: false, velH: 112,
-    origNotes: {}, origMeta: {},
+    origNotes: {}, origMeta: {}, sampleBindings: {}, trackSamples: {},
     clipboard: null, newSeq: 0,
     hover: null, noteDrag: null,
     selected: {},                 // noteId -> true（点选）
@@ -29,7 +29,19 @@
     bpmAtBeat: 0,
     offset: 0, audioIsPreview: false,
     tmTicks: [0], tmSecs: [0], bpmAt: [120],
-    _wantScrollPlayhead: true
+    // 标记（annotations）：一条标记 = 一句评论 + 选区（音符 / tick 区间 / 轨）
+    annotations: [], markerFilter: 'pending', markerDraft: null, markerSeq: 0,
+    _wantScrollPlayhead: true,
+    // 异步请求序号：只接受最新一次请求的响应（切曲 / 波形 / 试听）
+    pieceSeq: 0, peaksSeq: 0, settingsSeq: 0, previewSeq: 0,
+    // 轮询与设置串行化：同一时刻只允许一个请求在飞
+    chatPolling: false, revPolling: false, _settingsChain: null,
+    // 播放头按真实经过时间推进；CC 连发合并成一步撤销
+    _lastTick: null, _ccUndoAt: 0, metroClicks: 0,
+    // 保存竞态：保存期间又有改动时不自动重载，别吞掉新编辑
+    saveInFlight: false, editedDuringSave: false,
+    // 长曲子会压低 pps 以避开浏览器画布上限
+    ppsCapped: false
   };
   var roll = $('roll'), rctx = roll.getContext('2d');
   var velC = $('velCanvas'), vctx = velC.getContext('2d');
@@ -164,14 +176,34 @@
     });
   }
 
-  function selectPiece(id) {
+  function confirmDiscard(what) {
+    if (!state.dirty) return true;
+    return window.confirm('当前曲目有未保存的改动，确定放弃并' +
+                          (what || '继续') + '吗？');
+  }
+
+  function selectPiece(id, opts) {
     if (!id) return Promise.resolve();
+    if (state.rec) stopRecord();
+    if (!(opts && opts.force) && !confirmDiscard('切换曲目')) {
+      $('pieceSelect').value = state.doc ? state.doc.id : '';
+      return Promise.resolve();
+    }
+    // 切曲先停掉旧曲的播放 / 实时试听，否则旧音符会继续调度
+    stopAt(0);
+    var seq = ++state.pieceSeq;
     hint('载入 ' + id + ' …');
     $('pieceSelect').value = id;
     return fetch('/api/piece/' + encodeURIComponent(id)).then(function (r) { return r.json(); })
       .then(function (doc) {
+        if (seq !== state.pieceSeq) return;          // 旧响应：已有更新的切曲请求
         if (doc.error) { hint('载入失败：' + doc.error, true); return; }
         state.doc = doc;
+        state.sampleBindings = doc.sample_bindings || {};
+        state.trackSamples = doc.track_samples || {};
+        _sampleCache = {};
+        _trackBufs = {};
+        preloadTrackSamples();
         state.sel = null;
         state.undo = []; state.redo = [];
         state.dirty = false; state.selected = {};
@@ -195,14 +227,19 @@
         state.hidden = st.hidden || {};
         state.muted = st.muted || {};
         state.solo = st.solo || null;
-        state.filterProgram = null; state.filterText = '';
+        // filterProgram 是工程设置的一部分：切回来要恢复
+        state.filterProgram = (st.filterProgram === undefined || st.filterProgram === null ||
+                              st.filterProgram === '') ? null : st.filterProgram;
+        state.filterText = '';
         $('filterText').value = '';
-        $('filterInst').value = '';
         buildTempoIndex();
         rebuildBeats();
         state.offset = +(doc.offset || 0);
         state.audioIsPreview = false;
-        state.peaks = null;
+        state.peaks = null; state.peaksErr = null;
+        state.peaksSeq++;                  // 作废旧曲还在解码的波形
+        state.previewSeq++;                // 作废旧曲还在合成的试听
+        state.metroIdx = 0; state._lastTick = null;
         if (doc.has_audio) {
           audio.src = doc.wav;
           audio.load();
@@ -211,27 +248,46 @@
         else { audio.removeAttribute('src'); audio.load(); }
         fitPitch();
         buildTracks();
+        $('filterInst').value = state.filterProgram === null ? '' : String(state.filterProgram);
+        // 保存的筛选条件可能在这首曲子里没有：那就不要拿它把整首轨都藏起来
+        if (state.filterProgram !== null && $('filterInst').value !== String(state.filterProgram)) {
+          state.filterProgram = null;
+          $('filterInst').value = '';
+        }
         fitAll();
         scrollToNotes();
         drawAll(); updateStats(); updateSel(); updateDirtyBadge();
         hint(doc.title + ' · ' + fmtTime(doc.duration) + ' · ' +
              doc.tracks.length + ' 轨 · ' + doc.note_count + ' 音符');
-      }).catch(function (e) { hint('载入失败：' + e.message, true); });
+        // 切曲 / 保存后重载 / 手动重载都走这里：标记列表跟着刷新
+        state.markerDraft = null;
+        toggleMarkerComposer(false);
+        state.annotations = [];
+        renderAnnotations();
+        refreshAnnotations();
+      }).catch(function (e) {
+        if (seq === state.pieceSeq) hint('载入失败：' + e.message, true);
+      });
   }
 
   // 波形优先用浏览器解码（mp3/ogg/flac 都行），失败再退回服务端 peaks.py（只支持 wav）
   function loadPeaks(id) {
+    var seq = ++state.peaksSeq;
+    // 旧曲的解码结果回来时不能画到新曲上
+    function stale() { return seq !== state.peaksSeq || !state.doc || state.doc.id !== id; }
     var url = '/audio/' + encodeURIComponent(id);
     fetch(url).then(function (r) {
       if (!r.ok) throw new Error('no audio');
       return r.arrayBuffer();
     }).then(function (buf) {
+      if (stale()) return null;
       var ctx = _actx;
       if (!ctx) { ctx = new (window.AudioContext || window.webkitAudioContext)(); _actx = ctx; }
       return new Promise(function (resolve, reject) {
         ctx.decodeAudioData(buf, resolve, reject);
       });
     }).then(function (ab) {
+      if (!ab || stale()) return;
       var ch = ab.getChannelData(0);
       var n = 1600, step = Math.max(1, Math.floor(ch.length / n));
       var buckets = [];
@@ -244,20 +300,22 @@
         }
         buckets.push([+mn.toFixed(3), +mx.toFixed(3)]);
       }
-        state.peaks = { ok: true, buckets: buckets, duration: ab.duration, source: 'browser' };
+      state.peaks = { ok: true, buckets: buckets, duration: ab.duration, source: 'browser' };
       state.peaksErr = null;
       drawTimeline();
     }).catch(function (err) {
+      if (stale()) return;
       state.peaksErr = 'browser decode: ' + (err && err.message || err);
       fetch('/api/peaks?id=' + encodeURIComponent(id)).then(function (r) { return r.json(); })
         .then(function (res) {
+          if (stale()) return;
           if (!res || !res.ok || !res.buckets) {
             state.peaksErr += ' / server: ' + (res && res.detail || 'no buckets');
             return;
           }
           state.peaks = res;
           drawTimeline();
-        }).catch(function (e2) { state.peaksErr += ' / ' + e2.message; });
+        }).catch(function (e2) { if (!stale()) state.peaksErr += ' / ' + e2.message; });
     });
   }
 
@@ -293,17 +351,47 @@
 
   // ───────────── 布局 ─────────────
   var TL_H = 136, KEY_W = 68;
+  // 浏览器单边画布上限约 32767 像素；超了画布会失效（后半段直接画不出来）
+  var MAX_CANVAS_PX = 32767;
   function layout() {
     var d = state.doc;
     if (!d) return;
     var sc = $('rollScroll');
     var availW = sc.clientWidth, availH = sc.clientHeight;
-    var needW = d.duration * state.pps;
+    var dprv = dpr();
+    var maxW = Math.floor(MAX_CANVAS_PX / Math.max(1, dprv));
+    var maxH = Math.floor(MAX_CANVAS_PX / Math.max(1, dprv));
+    // ppsWanted 是用户的缩放意图，state.pps 是实际生效值：每次 layout 都从
+    // 「想要的」重算上限。若拿已经 cap 过的 pps 再算一次，第二次 layout
+    //（resize/纵向缩放都会触发）会得出 needW <= maxW，把 ppsCapped 清掉，
+    // 界面上「已自动降为…」的提示就消失了。
+    // 三个写入点：state 初始化、zoomX 滑杆 oninput、fitAll()。
+    var wantPps = (typeof state.ppsWanted === 'number' && state.ppsWanted > 0)
+      ? state.ppsWanted : state.pps;
+    var needW = d.duration * wantPps;
+    var capped = false;
+    // 太长的曲子：宁可降低 pps 也不让画布超过上限
+    if (needW > maxW && d.duration > 0) {
+      var fitPps = maxW / d.duration;
+      state.pps = fitPps >= 4 ? Math.max(4, Math.min(wantPps, fitPps)) : fitPps;
+      capped = state.pps < wantPps - 1e-9;
+      if ($('zoomX')) $('zoomX').value = Math.min(400, Math.max(4, Math.round(state.pps)));
+    } else {
+      state.pps = wantPps;
+    }
+    state.ppsCapped = capped;
+    needW = d.duration * state.pps;
+    // ppsCapped 的产品消费者：滑块最小 4 px/s，长曲被压到 4 以下时滑块读数
+    // 会失真，这里把真实的自动缩放值显式告诉人（否则该状态只有 e2e 在读）。
+    if ($('zoomNote')) {
+      $('zoomNote').textContent = state.ppsCapped
+        ? '长曲：横向已自动降为 ' + state.pps.toFixed(2) + ' px/s（画布上限）'
+        : '';
+    }
     var rows = state.pitchHi - state.pitchLo + 1;
     var needH = rows * state.rowH;
-    var w = Math.max(needW, availW);
-    var h = Math.max(needH, availH);
-    var dprv = dpr();
+    var w = Math.min(maxW, Math.max(needW, availW));
+    var h = Math.min(maxH, Math.max(needH, availH));
 
     roll.width = Math.round(w * dprv);
     roll.height = Math.round(h * dprv);
@@ -411,7 +499,8 @@
     var d = state.doc;
     if (!d) return;
     var sc = $('rollScroll');
-    state.pps = Math.max(4, (sc.clientWidth - 4) / Math.max(1, d.duration));
+    state.ppsWanted = Math.max(4, (sc.clientWidth - 4) / Math.max(1, d.duration));
+    state.pps = state.ppsWanted;
     $('zoomX').value = Math.min(400, Math.max(4, Math.round(state.pps)));
     var rows = state.pitchHi - state.pitchLo + 1;
     state.rowH = Math.max(4, Math.min(26, Math.floor((sc.clientHeight - 4) / rows)));
@@ -500,6 +589,7 @@
         var y = pitchY(n[2]), h = Math.max(3, rowH - 1);
         var isSel = !!state.selected[n[4]];
         var isHover = state.hover && state.hover.noteId === n[4];
+        var bound = !!state.sampleBindings[n[4]];
         if (w < 3.5) {
           rctx.fillStyle = t.color;
           rctx.fillRect(x, y + 1, Math.max(2, w), h - 1);
@@ -508,6 +598,12 @@
           rctx.fillRect(x, y + 1, w, h - 1);
           rctx.fillStyle = 'rgba(0,0,0,0.18)';
           rctx.fillRect(x, y + h - 3, w, 2);
+        }
+        if (bound) {
+          rctx.fillStyle = '#4fb6a5';
+          rctx.beginPath();
+          rctx.arc(Math.min(x + 4, x + w - 1), y + 4, 2.2, 0, Math.PI * 2);
+          rctx.fill();
         }
         if (isSel) {
           rctx.strokeStyle = '#f2b544';
@@ -627,6 +723,22 @@
       }
     });
 
+    // 标记（annotation）：待处理的在标尺上画小旗，让人一眼看见 AI 提了哪些点
+    (state.annotations || []).forEach(function (an) {
+      if (an.status !== 'pending' || an.start_tick == null) return;
+      var ax = tickToSec(an.start_tick) * pps;
+      if (ax < -4 || ax > W + 4) return;
+      if (an.end_tick != null) {
+        var bx = tickToSec(an.end_tick) * pps;
+        tctx.fillStyle = 'rgba(242,181,68,0.25)';
+        tctx.fillRect(ax, 0, Math.max(1, bx - ax), 2);
+      }
+      tctx.fillStyle = '#f2b544';
+      tctx.beginPath();
+      tctx.moveTo(ax, 0); tctx.lineTo(ax + 7, 4); tctx.lineTo(ax, 8);
+      tctx.closePath(); tctx.fill();
+    });
+
     // 轨道泳道
     var tracks = visibleTracks();
     var laneH = Math.max(8, Math.min(26, (H - rulerH - 8) / Math.max(1, tracks.length)));
@@ -711,16 +823,29 @@
 
   function saveProjectSettings(silent) {
     if (!state.doc) return Promise.resolve();
-    return fetch('/api/project', {
-      method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ id: state.doc.id, settings: {
-        muted: state.muted, solo: state.solo, hidden: state.hidden,
-        regions: state.regions, sections: state.sections,
-        filterProgram: state.filterProgram
-      }})
-    }).then(function (r) { return r.json(); }).then(function (res) {
-      if (!silent) hint(res.ok ? '工程设置已保存（clip/段落/静音）' : '设置保存失败', !res.ok);
-    }).catch(function (e) { if (!silent) hint('设置保存失败：' + e.message, true); });
+    var pieceId = state.doc.id;
+    // 调用时就把设置快照下来，并按顺序串行发送：晚到的旧请求不会盖掉新设置
+    var settings = {
+      muted: state.muted, solo: state.solo, hidden: state.hidden,
+      regions: cloneJSON(state.regions), sections: cloneJSON(state.sections),
+      filterProgram: state.filterProgram
+    };
+    var seq = ++state.settingsSeq;
+    function send() {
+      return fetch('/api/project', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ id: pieceId, settings: settings })
+      }).then(function (r) { return r.json(); }).then(function (res) {
+        if (!silent && seq === state.settingsSeq) {
+          hint(res.ok ? '工程设置已保存（clip/段落/静音）' : '设置保存失败', !res.ok);
+        }
+      }).catch(function (e) {
+        if (!silent && seq === state.settingsSeq) hint('设置保存失败：' + e.message, true);
+      });
+    }
+    var chain = (state._settingsChain || Promise.resolve()).then(send, send);
+    state._settingsChain = chain.catch(function () {});
+    return chain;
   }
 
   function drawVelocity() {
@@ -949,15 +1074,18 @@
       bS.className = 'tbtn' + (state.solo === k ? ' act' : ''); bS.textContent = 'S';
       bS.title = '独奏';
 
+      // 可见 / 静音 / 独奏都会写进工程设置：也要能撤销
       row.onclick = function (ev) {
         if (ev.target === nm) return;
+        pushUndo();
         state.hidden[k] = !state.hidden[k];
         buildTracks(); drawAll(); updateSel();
       };
-      bEye.onclick = function (ev) { ev.stopPropagation(); state.hidden[k] = !state.hidden[k]; buildTracks(); drawAll(); };
-      bM.onclick = function (ev) { ev.stopPropagation(); state.muted[k] = !state.muted[k]; buildTracks(); drawAll(); };
+      bEye.onclick = function (ev) { ev.stopPropagation(); pushUndo(); state.hidden[k] = !state.hidden[k]; buildTracks(); drawAll(); };
+      bM.onclick = function (ev) { ev.stopPropagation(); pushUndo(); state.muted[k] = !state.muted[k]; buildTracks(); drawAll(); };
       bS.onclick = function (ev) {
         ev.stopPropagation();
+        pushUndo();
         state.solo = (state.solo === k) ? null : k;
         buildTracks(); drawAll();
       };
@@ -965,7 +1093,10 @@
         ev.stopPropagation();
         var v = window.prompt('轨道名', t.name || '');
         if (v === null) return;
-        t.name = v.trim();
+        v = v.trim();
+        if (v === (t.name || '')) return;
+        pushUndo();
+        t.name = v;
         markDirty(); buildTracks();
       };
       inst.onclick = function (ev) {
@@ -975,6 +1106,8 @@
         var n = parseInt(p, 10);
         if (!isFinite(n)) { hint('需要 0-127 的数字', true); return; }
         n = clamp(n, 0, 127);
+        if (n === t.program) return;
+        pushUndo();
         t.program = n;
         t.instrument = (window.GM_NAMES && window.GM_NAMES[n]) || ('program ' + n);
         markDirty(); buildTracks();
@@ -1094,7 +1227,401 @@
     }
   }
 
+  // ───────────── 标记（annotation）：纯格式化函数 ─────────────
+  // [marker-pure:start] 这一段不读全局 state，可以单独抽出来用 node 验证。
+  // bar/beat 规则与后端 annotations._bar_beat 一致（都是 1-based）。
+  function barBeatAt(tick, bars, tpb) {
+    if (tick == null) return [null, null];
+    if (!bars || !bars.length) return [null, null];
+    var first = bars[0];
+    if (first[5] == null) return [first[0] + 1, null];
+    if (tick < first[5]) return [first[0] + 1, 1];
+    for (var i = 0; i < bars.length; i++) {
+      var b = bars[i];
+      if (b[5] == null) continue;
+      if (b[5] <= tick && tick < b[6]) {
+        var beat = Math.max(1, Math.round((tpb || 480) * 4 / Math.max(1, b[4])));
+        return [b[0] + 1, 1 + Math.floor((tick - b[5]) / beat)];
+      }
+    }
+    var last = bars[bars.length - 1];
+    if (last[5] == null) return [last[0] + 1, null];
+    var bt = Math.max(1, Math.round((tpb || 480) * 4 / Math.max(1, last[4])));
+    return [last[0] + 1, 1 + Math.max(0, Math.floor((tick - last[5]) / bt))];
+  }
+
+  function fmtBarBeat(pair) {
+    if (!pair || pair[0] == null) return '';
+    return '第 ' + pair[0] + ' 小节' + (pair[1] ? ' · 第 ' + pair[1] + ' 拍' : '');
+  }
+
+  function fmtBarBeatSpan(start, end) {
+    var a = fmtBarBeat(start);
+    if (!a) return '';
+    if (!end || end[0] == null) return a;
+    if (start[0] === end[0] && start[1] === end[1]) return a;
+    if (start[0] === end[0] && start[1]) {
+      return '第 ' + start[0] + ' 小节 · 第 ' + start[1] + '–' +
+        (end[1] || start[1]) + ' 拍';
+    }
+    var b = fmtBarBeat(end);
+    return a + (b ? ' – ' + b : '');
+  }
+
+  function markerSpanLabel(ann, bars, tpb) {
+    var ctx = (ann && ann.context) || {};
+    var bb = ctx.bar_beat || {};
+    var start = (bb.start && bb.start[0] != null) ? bb.start
+      : (ann && ann.start_tick != null ? barBeatAt(ann.start_tick, bars, tpb) : null);
+    var end = (bb.end && bb.end[0] != null) ? bb.end
+      : (ann && ann.end_tick != null ? barBeatAt(ann.end_tick, bars, tpb) : null);
+    var label = fmtBarBeatSpan(start, end);
+    if (label) return label;
+    if (ann && ann.start_tick != null) {
+      var s = ann.start_tick, e = ann.end_tick != null ? ann.end_tick : s;
+      return 'tick ' + s + (e !== s ? '–' + e : '');
+    }
+    return '未指定时间';
+  }
+
+  function markerKeyLabel(ann) {
+    var key = (ann && ann.context && ann.context.key) || {};
+    if (!key.ok || !key.root_name) return '调性未知';
+    var text = key.root_name + (key.scale ? ' ' + key.scale : '');
+    if (typeof key.confidence === 'number') {
+      text += ' · ' + Math.round(key.confidence * 100) + '%';
+    }
+    return text;
+  }
+
+  function markerChordLabel(ann, max) {
+    var chords = (ann && ann.context && ann.context.chords) || [];
+    if (!chords.length) return '';
+    var n = max || 4;
+    var parts = chords.slice(0, n).map(function (c) {
+      return (c.bar ? c.bar + ': ' : '') + (c.label || '?');
+    });
+    return parts.join(' · ') + (chords.length > n ? ' …' : '');
+  }
+
+  function markerTrackLabel(ann) {
+    var tr = (ann && ann.context && ann.context.track) || null;
+    if (tr && tr.name) return tr.name + (tr.instrument ? ' · ' + tr.instrument : '');
+    if (ann && ann.track != null) return '轨道 ' + (ann.track + 1);
+    return '';
+  }
+
+  function markerNoteCountLabel(ann) {
+    var n = (ann && ann.note_ids && ann.note_ids.length) || 0;
+    if (n) return n + ' 个音符';
+    return (ann && ann.start_tick != null) ? '时间区间' : '';
+  }
+
+  function markerStatusLabel(status) {
+    if (status === 'completed') return '已完成';
+    if (status === 'dismissed') return '已忽略';
+    if (status === 'pending') return '待处理';
+    return status || '未知';
+  }
+  // [marker-pure:end]
+
+  // ───────────── 标记：选区快照 / 面板 / 列表 / 决策 ─────────────
+  function markerSelectionInfo() {
+    if (!state.doc) return null;
+    var list = targetNotes();
+    var trackSet = {};
+    list.forEach(function (x) { trackSet[x.track.index] = true; });
+    var startTick = null, endTick = null;
+    if (state.sel) {
+      startTick = Math.max(0, Math.round(secToTick(state.sel.t0)));
+      endTick = Math.max(startTick, Math.round(secToTick(state.sel.t1)));
+    } else if (list.length) {
+      var lo = Infinity, hi = -Infinity;
+      list.forEach(function (x) {
+        var s = Math.max(0, Math.round(x.note[5]));
+        var e = s + Math.max(1, Math.round(x.note[6]));
+        if (s < lo) lo = s;
+        if (e > hi) hi = e;
+      });
+      startTick = lo; endTick = hi;
+    }
+    var trackKeys = Object.keys(trackSet);
+    return {
+      // 未保存的新音符 id（new:…）重载后就失效了，只带后端认识的 id；
+      // 它们的位置仍由 tick 区间覆盖。
+      noteIds: list.map(function (x) { return x.note[4]; }).filter(function (id) {
+        return String(id).indexOf('new:') !== 0;
+      }),
+      startTick: startTick, endTick: endTick,
+      track: trackKeys.length === 1 ? +trackKeys[0] : null,
+      trackCount: trackKeys.length,
+      noteCount: list.length
+    };
+  }
+
+  function markerTargetText(info) {
+    if (!info) return '';
+    var parts = [];
+    if (info.startTick != null) {
+      parts.push(markerSpanLabel(
+        { start_tick: info.startTick, end_tick: info.endTick, context: {} },
+        (state.doc && state.doc.bars) || [], state.tpb));
+    }
+    if (info.noteCount) parts.push(info.noteCount + ' 个音符');
+    if (info.trackCount === 1 && info.track != null) {
+      var t = findTrackIndex(info.track);
+      parts.push('轨 ' + (t ? (t.name || ('轨道 ' + (t.index + 1))) : info.track));
+    } else if (info.trackCount > 1) {
+      parts.push(info.trackCount + ' 条轨');
+    }
+    return parts.join(' · ');
+  }
+
+  function renderMarkerTarget(info) {
+    var el = $('markerTarget');
+    if (!el) return;
+    el.textContent = '';
+    if (!info || (!info.noteCount && info.startTick == null)) {
+      el.textContent = '先在卷帘上选音符或框选一段';
+      return;
+    }
+    var strong = document.createElement('b');
+    strong.textContent = markerTargetText(info) || '当前选区';
+    el.appendChild(strong);
+    var note = document.createElement('span');
+    note.textContent = '（按打开面板时的选区）';
+    el.appendChild(note);
+  }
+
+  function toggleMarkerComposer(force) {
+    var box = $('markerComposer');
+    if (!box) return;
+    var show = force === undefined ? box.hidden : !!force;
+    if (!show) {
+      box.hidden = true;
+      state.markerDraft = null;
+      return;
+    }
+    var info = markerSelectionInfo();
+    if (!info || (!info.noteIds.length && !info.noteCount && info.startTick == null)) {
+      hint('先在卷帘上选音符或框选时间区间，再加标记', true);
+      return;
+    }
+    state.markerDraft = info;
+    renderMarkerTarget(info);
+    box.hidden = false;
+    $('markerText').focus();
+    hint('写一句评论，Ctrl+Enter 提交（Esc 取消）');
+  }
+
+  function submitMarker() {
+    if (!state.doc) return;
+    var info = state.markerDraft;
+    if (!info) {
+      hint('先打开标记面板（Shift+M）', true);
+      return;
+    }
+    var comment = ($('markerText').value || '').trim();
+    if (!comment) { hint('写一句评论再提交', true); $('markerText').focus(); return; }
+    var body = { piece: state.doc.id, comment: comment };
+    if (info.noteIds.length) body.note_ids = info.noteIds;
+    if (info.startTick != null) {
+      body.start_tick = info.startTick;
+      body.end_tick = info.endTick;
+    }
+    if (info.track != null) body.track = info.track;
+    var btn = $('btnMarkerSubmit');
+    btn.disabled = true;
+    fetch('/api/annotations', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body)
+    }).then(function (r) {
+      return r.json().then(function (j) { return { status: r.status, body: j }; });
+    }).then(function (res) {
+      btn.disabled = false;
+      if (!res.body.ok) {
+        hint('提交失败：' + (res.body.detail || res.body.error || res.status), true);
+        return;
+      }
+      $('markerText').value = '';
+      toggleMarkerComposer(false);
+      hint('标记已提交（v' + res.body.annotation.request_version + '）');
+      refreshAnnotations();
+    }).catch(function (e) {
+      btn.disabled = false;
+      hint('提交失败：' + e.message, true);
+    });
+  }
+
+  function refreshAnnotations() {
+    if (!state.doc) {
+      state.annotations = [];
+      renderAnnotations();
+      return Promise.resolve();
+    }
+    var piece = state.doc.id;
+    var seq = ++state.markerSeq;
+    return fetch('/api/annotations?piece=' + encodeURIComponent(piece))
+      .then(function (r) { return r.json(); }).then(function (res) {
+        if (seq !== state.markerSeq || !state.doc || state.doc.id !== piece) return;
+        if (!res || !res.ok) {
+          hint('标记列表读取失败：' +
+               ((res && (res.detail || res.error)) || '未知错误'), true);
+          return;
+        }
+        state.annotations = res.annotations || [];
+        renderAnnotations();
+      }).catch(function (e) {
+        if (seq !== state.markerSeq) return;
+        hint('标记列表读取失败：' + e.message, true);
+      });
+  }
+
+  function renderAnnotations() {
+    var box = $('markerList');
+    if (!box) return;
+    var all = state.annotations || [];
+    var pending = all.filter(function (a) { return a.status === 'pending'; }).length;
+    var count = $('markerCount');
+    if (count) count.textContent = '（' + pending + ' 待处理 / ' + all.length + '）';
+    var filter = state.markerFilter || '';
+    var rows = filter ? all.filter(function (a) { return a.status === filter; }) : all;
+    box.innerHTML = '';
+    if (!rows.length) {
+      var empty = document.createElement('div');
+      empty.className = 'marker-empty';
+      empty.textContent = !state.doc ? '先打开一份曲子。'
+        : (filter === 'pending'
+          ? '没有待处理的标记。选中音符后点「✎ 标记」或按 Shift+M。'
+          : '没有标记。');
+      box.appendChild(empty);
+      return;
+    }
+    rows.forEach(function (a) { box.appendChild(markerCard(a)); });
+  }
+
+  function markerCard(a) {
+    var card = document.createElement('article');
+    card.className = 'marker-card ' + (a.status || 'pending');
+    card.dataset.id = a.id;
+    card.title = '点击定位到这条标记';
+    card.onclick = function () { jumpToAnnotation(a); };
+
+    var head = document.createElement('div');
+    head.className = 'marker-head';
+    var span = document.createElement('b');
+    span.textContent = markerSpanLabel(a, (state.doc && state.doc.bars) || [], state.tpb);
+    head.appendChild(span);
+    var badge = document.createElement('span');
+    badge.className = 'marker-badge ' + (a.status || 'pending');
+    badge.textContent = markerStatusLabel(a.status);
+    head.appendChild(badge);
+    var ver = document.createElement('span');
+    ver.className = 'marker-ver';
+    ver.textContent = 'v' + (a.request_version || 1);
+    ver.title = 'request_version：完成时必须带上它';
+    head.appendChild(ver);
+    card.appendChild(head);
+
+    var bits = [markerKeyLabel(a)];
+    var chords = markerChordLabel(a, 4);
+    if (chords) bits.push('和弦 ' + chords);
+    var tr = markerTrackLabel(a);
+    if (tr) bits.push('轨 ' + tr);
+    var cnt = markerNoteCountLabel(a);
+    if (cnt) bits.push(cnt);
+    var meta = document.createElement('div');
+    meta.className = 'marker-meta';
+    meta.textContent = bits.filter(Boolean).join(' · ');
+    card.appendChild(meta);
+
+    var comment = document.createElement('p');
+    comment.className = 'marker-comment';
+    comment.textContent = a.comment || '（无评论）';
+    card.appendChild(comment);
+
+    if (a.status === 'pending') {
+      var actions = document.createElement('div');
+      actions.className = 'marker-actions';
+      var jump = document.createElement('button');
+      jump.textContent = '跳转';
+      jump.onclick = function (ev) { ev.stopPropagation(); jumpToAnnotation(a); };
+      var done = document.createElement('button');
+      done.className = 'done';
+      done.textContent = '完成';
+      done.title = '标记为已处理（带当前 v' + a.request_version + '）';
+      done.onclick = function (ev) { ev.stopPropagation(); decideAnnotation(a, 'complete'); };
+      var ignore = document.createElement('button');
+      ignore.className = 'ignore';
+      ignore.textContent = '忽略';
+      ignore.onclick = function (ev) { ev.stopPropagation(); decideAnnotation(a, 'dismiss'); };
+      actions.appendChild(jump); actions.appendChild(done); actions.appendChild(ignore);
+      card.appendChild(actions);
+    } else if (a.completion) {
+      var fin = document.createElement('div');
+      fin.className = 'marker-meta';
+      fin.textContent = '由 ' + (a.completion.actor || '?') + ' 处理' +
+        (a.completion.note ? ' · ' + a.completion.note : '') +
+        (a.completion.at ? ' · ' + String(a.completion.at).replace('T', ' ') : '');
+      card.appendChild(fin);
+    }
+    return card;
+  }
+
+  function jumpToAnnotation(a) {
+    if (!state.doc || a.piece_id !== state.doc.id) return;
+    var want = {};
+    (a.note_ids || []).forEach(function (id) { want[id] = true; });
+    var found = {};
+    allTracks().forEach(function (t) {
+      t.notes.forEach(function (n) { if (want[n[4]]) found[n[4]] = { track: t, note: n }; });
+    });
+    var ids = Object.keys(found);
+    var at = a.start_tick != null ? tickToSec(a.start_tick)
+      : (ids.length ? found[ids[0]].note[0] : state.playT);
+    if (ids.length) {
+      state.selected = {};
+      ids.forEach(function (id) { state.selected[id] = true; });
+      state.sel = null;
+    } else if (a.start_tick != null) {
+      var t0 = tickToSec(a.start_tick);
+      var t1 = a.end_tick != null ? tickToSec(a.end_tick) : t0;
+      state.selected = {};
+      state.sel = { t0: t0, t1: Math.max(t0 + 0.001, t1), p0: 0, p1: 127 };
+    }
+    seek(at);
+    scrollToTime(at);
+    updateSel(); drawAll();
+    var missing = (a.note_ids || []).length - ids.length;
+    hint('已定位标记' + (ids.length ? '（选中 ' + ids.length + ' 音）' : '') +
+         (missing > 0 ? '；有 ' + missing + ' 个音符已不在当前 MIDI 里' : ''));
+  }
+
+  function decideAnnotation(a, action) {
+    var body = { id: a.id, action: action };
+    if (action === 'complete') body.request_version = a.request_version;
+    fetch('/api/annotations/decision', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body)
+    }).then(function (r) {
+      return r.json().then(function (j) { return { status: r.status, body: j }; });
+    }).then(function (res) {
+      if (res.status === 409 || res.body.error === 'conflict') {
+        hint('这条标记已被更新，已刷新到新版本', true);
+        refreshAnnotations();
+        return;
+      }
+      if (!res.body.ok) {
+        hint('处理失败：' + (res.body.detail || res.body.error || res.status), true);
+        return;
+      }
+      hint(action === 'complete' ? '标记已完成' : '标记已忽略');
+      refreshAnnotations();
+    }).catch(function (e) { hint('处理失败：' + e.message, true); });
+  }
+
   // ───────────── 撤销 / 重做（快照） ─────────────
+  function cloneJSON(v) { return v == null ? v : JSON.parse(JSON.stringify(v)); }
   function snapshot() {
     return {
       notes: allTracks().map(function (t) {
@@ -1104,13 +1631,24 @@
         return { key: trackKey(t), name: t.name, program: t.program,
                  instrument: t.instrument, volume: t.volume, pan: t.pan };
       }),
-      cc: JSON.parse(JSON.stringify(state.ccEdit || {})),
-      ccDirty: JSON.parse(JSON.stringify(state.ccDirty || {}))
+      cc: cloneJSON(state.ccEdit || {}),
+      ccDirty: cloneJSON(state.ccDirty || {}),
+      // clip / 段落 / 选中状态 / 轨道可见性也是可逆修改的一部分
+      regions: cloneJSON(state.regions || []),
+      sections: cloneJSON(state.sections || []),
+      selected: cloneJSON(state.selected || {}),
+      sel: cloneJSON(state.sel),
+      trackView: {
+        hidden: cloneJSON(state.hidden || {}),
+        muted: cloneJSON(state.muted || {}),
+        solo: state.solo
+      }
     };
   }
   function restore(snap) {
-    if (snap.cc) state.ccEdit = snap.cc;
-    if (snap.ccDirty) state.ccDirty = snap.ccDirty;
+    if (!snap) return;
+    if (snap.cc) state.ccEdit = cloneJSON(snap.cc);
+    if (snap.ccDirty) state.ccDirty = cloneJSON(snap.ccDirty);
     snap.notes.forEach(function (s) {
       var t = findTrackByKey(s.key);
       if (t) t.notes = s.arr.map(function (n) { return n.slice(); });
@@ -1120,27 +1658,61 @@
       if (t) { t.name = s.name; t.program = s.program; t.instrument = s.instrument;
                t.volume = s.volume; t.pan = s.pan; }
     });
+    if (snap.regions) state.regions = cloneJSON(snap.regions);
+    if (snap.sections) state.sections = cloneJSON(snap.sections);
+    if (snap.selected) state.selected = cloneJSON(snap.selected);
+    state.sel = snap.sel ? cloneJSON(snap.sel) : null;
+    if (snap.trackView) {
+      state.hidden = cloneJSON(snap.trackView.hidden || {});
+      state.muted = cloneJSON(snap.trackView.muted || {});
+      state.solo = snap.trackView.solo;
+    }
+    if (state.regionSeq < state.regions.length + 1) state.regionSeq = state.regions.length + 1;
   }
-  function pushUndo() {
-    state.undo.push(snapshot());
+  function pushUndoSnapshot(snap) {
+    state.undo.push(snap || snapshot());
     if (state.undo.length > 40) state.undo.shift();
     state.redo = [];
   }
+  function pushUndo() { pushUndoSnapshot(snapshot()); }
+  // 外部 MIDI CC 是一串连续消息：按时间窗合并成一步撤销，别一次旋钮几十步
+  function pushUndoCC() {
+    var now = Date.now();
+    if (now - (state._ccUndoAt || 0) < 700) return;
+    state._ccUndoAt = now;
+    pushUndo();
+  }
+  function settingsSignature() {
+    return JSON.stringify({
+      regions: state.regions, sections: state.sections,
+      muted: state.muted, solo: state.solo, hidden: state.hidden,
+      filterProgram: state.filterProgram
+    });
+  }
   function undo() {
     if (!state.undo.length) { hint('没有可撤销的操作', true); return; }
+    var sig = settingsSignature();
     state.redo.push(snapshot());
     restore(state.undo.pop());
-    state.dirty = true; updateDirtyBadge(); buildTracks(); drawAll(); updateSel();
+    touchDirty(); updateDirtyBadge(); buildTracks(); drawAll(); updateSel(); updateStats();
+    if (sig !== settingsSignature()) saveProjectSettings(true);   // 工程设置也回滚
     hint('已撤销（' + state.undo.length + ' 步可撤销）');
   }
   function redo() {
     if (!state.redo.length) { hint('没有可重做的操作', true); return; }
+    var sig = settingsSignature();
     state.undo.push(snapshot());
     restore(state.redo.pop());
-    state.dirty = true; updateDirtyBadge(); buildTracks(); drawAll(); updateSel();
+    touchDirty(); updateDirtyBadge(); buildTracks(); drawAll(); updateSel(); updateStats();
+    if (sig !== settingsSignature()) saveProjectSettings(true);
     hint('已重做');
   }
-  function markDirty() { state.dirty = true; updateDirtyBadge(); pushPending(); }
+  function touchDirty() {
+    state.dirty = true;
+    // 正在进行的保存里没有这次改动：回来时别自动重载把它盖掉
+    if (state.saveInFlight) state.editedDuringSave = true;
+  }
+  function markDirty() { touchDirty(); updateDirtyBadge(); pushPending(); updateStats(); }
   function updateDirtyBadge() {
     var el = $('btnSave');
     if (!el) return;
@@ -1313,6 +1885,8 @@
         orig: { start: n.note[0], dur: n.note[1], pitch: n.note[2], vel: n.note[3] },
         moved: false, isNew: true, set: [n]
       };
+      // 画笔单击就已经新增了音符：立刻标脏并推送 pending
+      markDirty();
       drawAll(); updateSel();
       return;
     }
@@ -1325,7 +1899,7 @@
         state.selected = {}; state.selected[id] = true;
         state.sel = null;
       }
-      audition(hit.note[2], hit.note[3]);
+      audition(hit.note[2], hit.note[3], hit.note[4]);
       var set = targetNotes();
       if (!set.length) set = [{ track: hit.track, note: hit.note }];
       state.noteDrag = {
@@ -1366,9 +1940,7 @@
       if (!g.moved) return;
       if (!g.pushed && g.beforeSnap) {
         // 第一次真的动了才压栈：点一下不该产生一步撤销
-        state.undo.push(g.beforeSnap);
-        if (state.undo.length > 40) state.undo.shift();
-        state.redo = [];
+        pushUndoSnapshot(g.beforeSnap);
         g.pushed = true;
       }
       var noSnap = ev.altKey;
@@ -1396,7 +1968,7 @@
           var np = s.pitch + dRow;
           if (np >= 0 && np <= 127) s.note[2] = np;
         });
-        audition(g.set[0].note[2], g.set[0].note[3]);
+        audition(g.set[0].note[2], g.set[0].note[3], g.set[0].note[4]);
         hint('移动 ' + dTick + ' tick · ' + noteName(g.set[0].note[2]) +
              ' @ ' + fmtTime(g.set[0].note[0]));
       }
@@ -1435,7 +2007,7 @@
     if (state.noteDrag) {
       var g = state.noteDrag;
       state.noteDrag = null;
-      if (g.moved) { markDirty(); }
+      if (g.moved || g.isNew) { markDirty(); }
       drawAll(); updateSel();
       return;
     }
@@ -1451,6 +2023,9 @@
       ev.preventDefault();
       var dy = ev.deltaY > 0 ? -3 : 3;
       state.pps = clamp(state.pps + dy, 4, 400);
+      // 滚轮也是「用户缩放意图」的写入点：不写 ppsWanted，下一次 layout
+      // 会把它拉回旧 wanted，缩放看起来像没生效（rev-studio R4）。
+      state.ppsWanted = state.pps;
       $('zoomX').value = Math.min(400, Math.round(state.pps));
       layout(); drawAll();
       return;
@@ -1583,7 +2158,6 @@
     var x = ev.clientX - r.left, y = ev.clientY - r.top;
     var rg = regionAt(x, y);
     if (rg) {
-      pushUndo();
       var t = findTrackIndex(rg.track);
       var inside = t ? t.notes.filter(function (n) {
         return n[5] >= rg.start_tick && n[5] < rg.end_tick;
@@ -1591,7 +2165,7 @@
       state.regionDrag = {
         region: rg, x0: x, startTick: rg.start_tick, endTick: rg.end_tick,
         notes: inside.map(function (n) { return { n: n, tick: n[5] }; }),
-        moved: false
+        moved: false, beforeSnap: snapshot(), pushed: false
       };
       try { tl.setPointerCapture(ev.pointerId); } catch (e) {}
       return;
@@ -1608,6 +2182,7 @@
                 Math.round(snapTick(secToTick(state.regionDrag.x0 / state.pps)));
     if (!delta) return;
     var d = state.regionDrag;
+    if (!d.pushed) { pushUndoSnapshot(d.beforeSnap); d.pushed = true; }
     d.moved = true;
     d.region.start_tick = Math.max(0, d.startTick + delta);
     d.region.end_tick = Math.max(d.region.start_tick + 1, d.endTick + delta);
@@ -1641,6 +2216,7 @@
     var rg = regionAt(ev.clientX - r.left, ev.clientY - r.top);
     if (!rg) return;
     ev.preventDefault();
+    pushUndo();
     state.regions = state.regions.filter(function (x) { return x.id !== rg.id; });
     saveProjectSettings(false);
     drawAll();
@@ -1654,7 +2230,10 @@
     if (!rg) return;
     var name = window.prompt('Clip 名称', rg.name || '');
     if (name === null) return;
-    rg.name = name.trim() || rg.name;
+    var nm = name.trim() || rg.name;
+    if (nm === rg.name) return;
+    pushUndo();
+    rg.name = nm;
     saveProjectSettings(false);
     drawAll();
   });
@@ -1717,6 +2296,7 @@
     var name = window.prompt('段落名', '段落 ' + ((state.sections || []).length + 1));
     if (name === null) return;
     var role = window.prompt('段落角色（可空：intro / verse / chorus / bridge / outro）', '');
+    pushUndo();
     state.sections.push({ id: 'sec' + Date.now(), name: name.trim() || '段落',
                           role: (role || '').trim(), start_tick: a, end_tick: b });
     saveProjectSettings(false);
@@ -1740,6 +2320,7 @@
       var b = ev.target.closest('button[data-del]');
       if (!b) return;
       var i = +b.closest('tr').dataset.i;
+      pushUndo();
       state.sections.splice(i, 1);
       saveProjectSettings(true);
       drawAll();
@@ -1760,7 +2341,7 @@
     target.notes.sort(function (a, b) { return a[0] - b[0]; });
     state.selected = {}; state.selected[n[4]] = true;
     state.sel = null;
-    audition(n[2], n[3]);
+    audition(n[2], n[3], n[4]);
     return { track: target, note: n };
   }
 
@@ -1872,8 +2453,11 @@
   function runOp(op, params) {
     var list = targetNotes();
     if (!list.length) { hint('先选音符', true); return; }
+    var pieceId = state.doc.id;
+    // 先压栈再发请求：请求回来前用户还能继续编辑
+    pushUndo();
     callTransform(noteDicts(list), op, params, function (after) {
-      pushUndo();
+      if (!state.doc || state.doc.id !== pieceId) return;   // 已经切曲：丢弃旧响应
       applyOpResult(list, after, {});
       afterChange('已应用 ' + op + '（' + list.length + ' 个音符）');
     });
@@ -1887,8 +2471,10 @@
       t.notes.forEach(function (n) { list.push({ track: t, note: n }); });
     });
     if (!list.length) { hint('没有音符', true); return; }
+    var pieceId = state.doc.id;
+    pushUndo();
     callTransform(noteDicts(list), op, params, function (after) {
-      pushUndo();
+      if (!state.doc || state.doc.id !== pieceId) return;
       var changed = applyOpResult(list, after, { allowDelete: !!allowDelete });
       afterChange(changed ? ('已应用 ' + op) : ('没有变化（' + op + '）'));
     });
@@ -1896,12 +2482,71 @@
 
 
   // ───────────── WebAudio 试音（本机合成，不加依赖） ─────────────
-  var _actx = null, _lastAud = 0, _lastAudPitch = -1;
-  function audition(pitch, vel) {
-    if (!$('sndChk') || !$('sndChk').checked) return;
-    var now = Date.now();
-    if (now - _lastAud < 55 && pitch === _lastAudPitch) return;
-    _lastAud = now; _lastAudPitch = pitch;
+  var _actx = null, _lastAud = 0, _lastAudPitch = -1, _sampleCache = {};
+  var _trackBufs = {};
+
+
+  function trackSampleKey(ts) {
+    return [ts.url, ts.gain, ts.root_pitch, ts.pitch_shift_semitones,
+            ts.offset_sec, ts.loop].join('|');
+  }
+  function trackOfNote(noteId) {
+    var tracks = allTracks();
+    for (var i = 0; i < tracks.length; i++) {
+      var notes = tracks[i].notes;
+      for (var j = 0; j < notes.length; j++) {
+        if (notes[j][4] === noteId) return tracks[i].index;
+      }
+    }
+    return null;
+  }
+  function preloadTrackSamples() {
+    if (!state.trackSamples) return;
+    Object.keys(state.trackSamples).forEach(function (k) {
+      var ts = state.trackSamples[k];
+      if (!ts || !ts.url) return;
+      var key = trackSampleKey(ts);
+      if (_trackBufs[key]) return;
+      try {
+        _actx = _actx || new (window.AudioContext || window.webkitAudioContext)();
+      } catch (e) { return; }
+      fetch(ts.url).then(function (r) { return r.arrayBuffer(); })
+        .then(function (ab) { return _actx.decodeAudioData(ab); })
+        .then(function (buf) { _trackBufs[key] = buf; })
+        .catch(function () {});
+    });
+  }
+  function playTrackSample(ts, pitch, vel, fallback) {
+    try {
+      _actx = _actx || new (window.AudioContext || window.webkitAudioContext)();
+      if (_actx.state === 'suspended') _actx.resume();
+      var key = trackSampleKey(ts);
+      var root = ts.root_pitch == null ? 60 : ts.root_pitch;
+      var rate = Math.pow(2, ((pitch - root) + (ts.pitch_shift_semitones || 0)) / 12);
+      var start = function (buf) {
+        var t = _actx.currentTime;
+        var src = _actx.createBufferSource(), g = _actx.createGain();
+        src.buffer = buf;
+        src.loop = !!ts.loop;
+        src.playbackRate.value = rate;
+        var dur = Math.min(4, buf.duration / rate);
+        var peak = Math.min(0.5, 0.05 + (vel || 90) / 127 * 0.3) *
+                   (ts.gain == null ? 1 : ts.gain);
+        g.gain.setValueAtTime(0.0001, t);
+        g.gain.linearRampToValueAtTime(peak, t + 0.008);
+        if (!src.loop) g.gain.exponentialRampToValueAtTime(0.0001, t + Math.max(0.05, dur));
+        src.connect(g); g.connect(_actx.destination);
+        src.start(t, Math.max(0, ts.offset_sec || 0));
+        if (!src.loop) src.stop(t + dur + 0.05);
+      };
+      if (_trackBufs[key]) { start(_trackBufs[key]); return; }
+      fetch(ts.url).then(function (r) { return r.arrayBuffer(); })
+        .then(function (ab) { return _actx.decodeAudioData(ab); })
+        .then(function (buf) { _trackBufs[key] = buf; start(buf); })
+        .catch(function () { if (fallback) fallback(); });
+    } catch (e) { if (fallback) fallback(); }
+  }
+  function playTriangle(pitch, vel) {
     try {
       _actx = _actx || new (window.AudioContext || window.webkitAudioContext)();
       if (_actx.state === 'suspended') _actx.resume();
@@ -1916,6 +2561,56 @@
       o.connect(g); g.connect(_actx.destination);
       o.start(t); o.stop(t + 0.45);
     } catch (e) { /* 没有音频设备也照样编辑 */ }
+  }
+
+  function playSample(binding, vel, fallback) {
+    try {
+      _actx = _actx || new (window.AudioContext || window.webkitAudioContext)();
+      if (_actx.state === 'suspended') _actx.resume();
+      var start = function (buf) {
+        var t = _actx.currentTime;
+        var src = _actx.createBufferSource(), g = _actx.createGain();
+        src.buffer = buf;
+        src.loop = !!binding.loop;
+        var rate = Math.pow(2, (binding.pitch_shift_semitones || 0) / 12);
+        src.playbackRate.value = rate;
+        var dur = Math.min(4, buf.duration / rate);
+        var peak = Math.min(0.5, 0.05 + (vel || 90) / 127 * 0.3) *
+                   (binding.gain == null ? 1 : binding.gain);
+        g.gain.setValueAtTime(0.0001, t);
+        g.gain.linearRampToValueAtTime(peak, t + 0.008);
+        if (!src.loop) g.gain.exponentialRampToValueAtTime(0.0001, t + Math.max(0.05, dur));
+        src.connect(g); g.connect(_actx.destination);
+        src.start(t, Math.max(0, binding.offset_sec || 0));
+        if (!src.loop) src.stop(t + dur + 0.05);
+      };
+      var key = [binding.url, binding.gain, binding.pitch_shift_semitones,
+                 binding.offset_sec, binding.loop].join('|');
+      if (_sampleCache[key]) { start(_sampleCache[key]); return; }
+      fetch(binding.url).then(function (r) { return r.arrayBuffer(); })
+        .then(function (ab) { return _actx.decodeAudioData(ab); })
+        .then(function (buf) { _sampleCache[key] = buf; start(buf); })
+        .catch(function () { if (fallback) fallback(); });
+    } catch (e) { if (fallback) fallback(); }
+  }
+
+  function audition(pitch, vel, noteId) {
+    if (!$('sndChk') || !$('sndChk').checked) return;
+    var now = Date.now();
+    if (now - _lastAud < 55 && pitch === _lastAudPitch) return;
+    _lastAud = now; _lastAudPitch = pitch;
+    var track = noteId ? trackOfNote(noteId) : null;
+    var ts = track != null ? state.trackSamples[String(track)] : null;
+    if (ts && ts.url) {
+      playTrackSample(ts, pitch, vel, function () { playTriangle(pitch, vel); });
+      return;
+    }
+    var binding = noteId && state.sampleBindings && state.sampleBindings[noteId];
+    if (binding && binding.url) {
+      playSample(binding, vel, function () { playTriangle(pitch, vel); });
+      return;
+    }
+    playTriangle(pitch, vel);
   }
 
   function findTrackIndex(index) {
@@ -1933,6 +2628,8 @@
     if (!tr) return;
     var at = Math.max(0, Math.round(snapTick(secToTick(state.playT))));
     var dur = Math.max(1, currentGridTicks() * 2);
+    var pieceId = state.doc.id;
+    var before = snapshot();
     fetch('/api/chord', {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ spec: spec, octave: 4, start_tick: at,
@@ -1940,7 +2637,8 @@
                              track: tr.index, channel: tr.channel })
     }).then(function (r) { return r.json(); }).then(function (res) {
       if (!res.ok) { hint('和弦失败：' + (res.detail || res.error), true); return; }
-      pushUndo();
+      if (!state.doc || state.doc.id !== pieceId) return;
+      pushUndoSnapshot(before);
       res.notes.forEach(function (x) {
         var st = Math.max(0, Math.round(x.start_tick));
         var dt = Math.max(1, Math.round(x.duration_ticks));
@@ -2086,6 +2784,7 @@
   // ───────────── 保存 ─────────────
   function saveEdits() {
     if (!state.doc) return;
+    if (state.saveInFlight) { hint('上一次保存还在进行，请稍候', true); return; }
     var patch = collectPatch();
     var total = patch.updates.length + patch.adds.length + patch.deletes.length +
                 patch.track_edits.length + patch.cc_edits.length;
@@ -2093,6 +2792,8 @@
     hint('保存中…（改 ' + patch.updates.length + ' / 增 ' + patch.adds.length +
          ' / 删 ' + patch.deletes.length + ' / 轨 ' + patch.track_edits.length +
          ' / CC ' + patch.cc_edits.length + '）');
+    state.saveInFlight = true;
+    state.editedDuringSave = false;
     fetch('/api/patch', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -2100,6 +2801,7 @@
                              base: state.doc.proposal_rev || state.doc.rev })
     }).then(function (r) { return r.json().then(function (j) { j._status = r.status; return j; }); })
     .then(function (res) {
+      state.saveInFlight = false;
       if (res.error === 'conflict') {
         hint('保存被拒：这份 MIDI 已在别处被改过（' + res.detail +
              '）。请先点「重载」再改，避免覆盖别人的改动。', true);
@@ -2112,11 +2814,20 @@
                 (res.cc_tracks ? ' / CC 轨 ' + res.cc_tracks : '') +
                 (res.meta_events ? ' / meta ' + res.meta_events : '') +
                 '）⛔ 原文件未动';
-      hint(msg);
-      return loadPieces(res.piece_id)
-        .then(function () { return selectPiece(res.piece_id); })
-        .then(function () { hint(msg); });
-    }).catch(function (e) { hint('保存失败：' + e.message, true); });
+      var raced = state.editedDuringSave;
+      return loadPieces(res.piece_id).then(function () {
+        if (raced) {
+          // 保存期间又改了：自动重载会把新改动丢掉，交给人决定
+          hint(msg + '（保存期间又有新改动，未自动重载，当前编辑仍在）');
+          return;
+        }
+        return selectPiece(res.piece_id, { force: true })
+          .then(function () { hint(msg); });
+      });
+    }).catch(function (e) {
+      state.saveInFlight = false;
+      hint('保存失败：' + e.message, true);
+    });
   }
 
   // ───────────── 播放（含音频偏移） ─────────────
@@ -2134,8 +2845,32 @@
       var at = state.playT + (state.audioIsPreview ? 0 : state.offset);
       try { audio.currentTime = Math.max(0, at); } catch (e) {}
     }
+    state._lastTick = performance.now();
     drawAll();
     if (state._rafId) followPlayhead();
+  }
+
+  // 无音频文件时按真实经过时间推进：帧率不影响速度
+  function stepPlayhead(nowMs) {
+    var now = nowMs == null ? performance.now() : nowMs;
+    var dt = state._lastTick == null ? 0 : (now - state._lastTick) / 1000;
+    state._lastTick = now;
+    if (!(dt > 0)) return 0;
+    // 后台标签页 / 系统休眠会让 rAF 停摆，回到前台时 dt 可能是几十秒。
+    // 播放头按真实经过时间补齐，⛔ 不截断（截断会让播放头永久落后）。
+    state.playT += dt;
+    if (state.loopOn && state.loop && state.playT >= state.loop.b) {
+      state.playT = state.loop.a;
+      onLoopWrap();
+    }
+    return dt;
+  }
+
+  // 循环回绕后节拍器 / 实时试听 / 录音的游标都要归零，否则第二遍不再打点
+  function onLoopWrap() {
+    state.metroIdx = 0;
+    if (state.rtPlaying) state.rtIndex = 0;
+    if (state.rec) state.rec.open = {};
   }
 
   function tick() {
@@ -2147,35 +2882,30 @@
       state.playT += rdt;
       if (state.loopOn && state.loop && state.playT >= state.loop.b) {
         state.playT = state.loop.a;
-        state.rtIndex = 0;
+        onLoopWrap();
       }
       if (state.playT > state.doc.duration) { stopAt(0); return; }
       rtSchedule(); drawAll(); followPlayhead();
       state._rafId = requestAnimationFrame(tick);
       return;
     }
-    if (state.loopOn && state.loop && !audio.paused && audio.src) {
-      var cur = audio.currentTime - (state.audioIsPreview ? 0 : state.offset);
-      if (cur >= state.loop.b || cur < state.loop.a - 0.4) {
-        audio.currentTime = state.loop.a + (state.audioIsPreview ? 0 : state.offset);
-      }
-    }
     if (audio.src && !audio.paused) {
+      // 有音频文件：时间轴跟音频走（偏移 = 音频时间 - MIDI 时间）
       state.playT = Math.max(0, audio.currentTime - (state.audioIsPreview ? 0 : state.offset));
+      state._lastTick = performance.now();
+      if (state.loopOn && state.loop &&
+          (state.playT >= state.loop.b || state.playT < state.loop.a - 0.4)) {
+        audio.currentTime = state.loop.a + (state.audioIsPreview ? 0 : state.offset);
+        state.playT = state.loop.a;
+        onLoopWrap();
+      }
     } else if (!audio.src) {
-      state.playT += 0.016;
+      stepPlayhead();
       if (state.playT > state.doc.duration) { stopAt(0); return; }
+    } else {
+      state._lastTick = performance.now();
     }
     if (state.metroOn) metroSchedule();
-    if (state.loopOn && state.loop) {
-      if (state.playT >= state.loop.b) {
-        if (audio.src && !audio.paused) {
-          audio.currentTime = state.loop.a + (state.audioIsPreview ? 0 : state.offset);
-        } else {
-          state.playT = state.loop.a;
-        }
-      }
-    }
     drawAll(); followPlayhead();
     state._rafId = requestAnimationFrame(tick);
   }
@@ -2216,11 +2946,13 @@
       }
     } else {
       if (!$('btnPlay').textContent.match('暂停')) {
-        state.playT = 0;
+        // 从当前播放头继续；只有已经到结尾才回到开头
+        if (state.playT >= (state.doc.duration || 0)) state.playT = 0;
+        state._lastTick = performance.now();
         $('btnPlay').textContent = '⏸ 暂停';
       } else {
         $('btnPlay').textContent = '▶ 播放';
-        state._rafId = null;
+        if (state._rafId) { cancelAnimationFrame(state._rafId); state._rafId = null; }
         drawAll();
         return;
       }
@@ -2228,16 +2960,46 @@
     state._rafId = requestAnimationFrame(tick);
   }
 
+  // 试听后把音频源恢复成原曲，并保留「音频时间 = MIDI 时间 + 偏移」的语义
+  function restoreAudioSrc() {
+    if (!state.audioIsPreview) return;
+    state.audioIsPreview = false;
+    if (state.doc && state.doc.has_audio) {
+      var want = Math.max(0, state.playT + (state.offset || 0));
+      audio.src = state.doc.wav;
+      var wantSrc = audio.src;
+      audio.load();
+      audio.addEventListener('loadedmetadata', function once() {
+        audio.removeEventListener('loadedmetadata', once);
+        if (audio.src !== wantSrc) return;      // 期间又开始了新的试听
+        try { audio.currentTime = want; } catch (e) {}
+      });
+    } else {
+      audio.removeAttribute('src');
+      audio.load();
+    }
+    $('btnPlay').textContent = '▶ 播放';
+  }
+
   function stopAt(t) {
     stopRealtime();
     state.playT = t || 0;
-    if (audio.src) { audio.pause(); try { audio.currentTime = 0; } catch (e) {} }
-    $('btnPlay').textContent = '▶ 播放';
+    state.metroIdx = 0;
+    state._lastTick = null;
     if (state._rafId) { cancelAnimationFrame(state._rafId); state._rafId = null; }
+    if (state.audioIsPreview) restoreAudioSrc();
+    else if (audio.src) {
+      audio.pause();
+      try { audio.currentTime = Math.max(0, state.playT + state.offset); } catch (e) {}
+    }
+    $('btnPlay').textContent = '▶ 播放';
     drawAll();
   }
 
-  audio.addEventListener('ended', function () { stopAt(0); });
+  audio.addEventListener('ended', function () {
+    if (state.audioIsPreview) { restoreAudioSrc(); drawAll(); return; }
+    stopAt(0);
+  });
 
   function toggleLoop() {
     if (!state.loop && state.sel) state.loop = { a: state.sel.t0, b: state.sel.t1 };
@@ -2257,7 +3019,9 @@
   // ───────────── 试听（按静音/独奏从 MIDI 合成） ─────────────
   function quickPreview(extra) {
     if (!state.doc) return;
-    var url = '/api/preview?id=' + encodeURIComponent(state.doc.id) + '&v=' + Date.now();
+    var pieceId = state.doc.id;
+    var seq = ++state.previewSeq;
+    var url = '/api/preview?id=' + encodeURIComponent(pieceId) + '&v=' + Date.now();
     if (extra) {
       url += extra;
     } else {
@@ -2273,6 +3037,7 @@
     $('btnQuick').disabled = true;
     fetch(url).then(function (r) { return r.json(); }).then(function (res) {
       $('btnQuick').disabled = false;
+      if (seq !== state.previewSeq || !state.doc || state.doc.id !== pieceId) return;
       if (!res.ok) { hint('合成失败：' + (res.detail || res.error), true); return; }
       var t = state.playT;
       state.audioIsPreview = true;
@@ -2280,6 +3045,7 @@
       audio.load();
       audio.addEventListener('loadedmetadata', function once() {
         audio.removeEventListener('loadedmetadata', once);
+        if (seq !== state.previewSeq || !state.audioIsPreview) return;
         try { audio.currentTime = Math.min(t, audio.duration || 0); } catch (e) {}
         audio.play().catch(function () {});
         $('btnPlay').textContent = '⏸ 暂停';
@@ -2287,7 +3053,7 @@
       }, { once: true });
     }).catch(function (e) {
       $('btnQuick').disabled = false;
-      hint('合成失败：' + e.message, true);
+      if (seq === state.previewSeq) hint('合成失败：' + e.message, true);
     });
   }
 
@@ -2317,7 +3083,7 @@
     o.start(at); o.stop(at + 0.07);
   }
   function metroSchedule() {
-    if (!state.metroOn || !_actx || !state.doc) { state.metroIdx = 0; return; }
+    if (!state.metroOn || !state.doc) { state.metroIdx = 0; return; }
     var beats = state.beatSecs || [];
     if (!beats.length) return;
     while (state.metroIdx < beats.length && beats[state.metroIdx] < state.playT - 0.3) state.metroIdx++;
@@ -2325,8 +3091,11 @@
     while (state.metroIdx < beats.length && beats[state.metroIdx] <= horizon) {
       var b = beats[state.metroIdx];
       if (b >= state.playT - 0.05) {
-        metroClick(_actx.currentTime + Math.max(0, b - state.playT),
-                   !!state.barBits[Math.round(b * 1000)]);
+        state.metroClicks = (state.metroClicks || 0) + 1;
+        if (_actx) {
+          metroClick(_actx.currentTime + Math.max(0, b - state.playT),
+                     !!state.barBits[Math.round(b * 1000)]);
+        }
       }
       state.metroIdx++;
     }
@@ -2372,6 +3141,7 @@
       var tick = Math.max(0, Math.round(snapTick(secToTick(state.playT))));
       pts.push([tick, clamp(d2, 0, laneMax())]);
       pts.sort(function (a, b) { return a[0] - b[0]; });
+      pushUndoCC();
       laneSet(tr, pts);
       drawAll(); markDirty();
     }
@@ -2420,6 +3190,7 @@
     var track = visibleTracks()[0] || allTracks()[0];
     if (!track) { hint('没有可写轨道', true); return; }
     if (!state.midi.access) connectMidi();
+    pushUndo();                              // 一次录音 = 一步撤销
     state.rec = { track: track, open: {}, startedAt: state.playT };
     if (!isPlaying()) play();
     state.metroIdx = 0;
@@ -2446,6 +3217,7 @@
   var proposalDialogSeq = 0;
   function openDlg(title, html, actions) {
     proposalDialogSeq++;
+    if (!state._dlgReturn) state._dlgReturn = document.activeElement;
     $('dlgTitle').textContent = title;
     $('dlgBody').innerHTML = html;
     var box = $('dlgActions');
@@ -2458,8 +3230,188 @@
       box.appendChild(b);
     });
     $('dlg').hidden = false;
+    // 焦点移进对话框；Escape / Tab 由全局 keydown 处理
+    var target = $('dlgBody').querySelector('input, select, textarea') || $('dlgClose');
+    try { target.focus(); } catch (e) {}
   }
-  function closeDlg() { proposalDialogSeq++; stopProposalAudio(); $('dlg').hidden = true; }
+  function closeDlg() {
+    proposalDialogSeq++;
+    stopProposalAudio();
+    $('dlg').hidden = true;
+    if (state._dlgReturn && state._dlgReturn.focus) {
+      try { state._dlgReturn.focus(); } catch (e) {}
+    }
+    state._dlgReturn = null;
+  }
+  function focusableIn(root) {
+    if (!root) return [];
+    return Array.prototype.filter.call(
+      root.querySelectorAll('button, [href], input, select, textarea, [tabindex]:not([tabindex="-1"])'),
+      function (el) { return !el.disabled && el.offsetParent !== null; });
+  }
+  function trapFocus(ev, root) {
+    var list = focusableIn(root);
+    if (!list.length) { ev.preventDefault(); if (root && root.focus) root.focus(); return; }
+    var first = list[0], last = list[list.length - 1];
+    if (ev.shiftKey && (document.activeElement === first || !root.contains(document.activeElement))) {
+      ev.preventDefault(); last.focus();
+    } else if (!ev.shiftKey && (document.activeElement === last || !root.contains(document.activeElement))) {
+      ev.preventDefault(); first.focus();
+    }
+  }
+
+
+  function openTrackSampleDlg() {
+    fillSampleList();
+    if (!state.doc) return;
+    var tracks = visibleTracks();
+    if (!tracks.length) { hint('没有可绑定的轨', true); return; }
+    var tr = tracks[0];
+    var ts = state.trackSamples[String(tr.index)] || {};
+    openDlg('轨采样（轨 ' + tr.index + ' · ' + (tr.name || '未命名') + '）',
+      '<div class="smpform">' +
+      '<label>轨序号<input id="tsTrack" type="number" min="0" value="' + tr.index + '"></label>' +
+      '<label>采样路径（music root 内）<input id="tsSrc" list="smpList" value="' + escAttr(ts.source || 'samples/kick.wav') + '"></label>' +
+      '<label>root pitch<input id="tsRoot" type="number" min="0" max="127" value="' + (ts.root_pitch == null ? 60 : ts.root_pitch) + '"></label>' +
+      '<label>音量（0–2）<input id="tsGain" type="number" step="0.05" min="0" max="2" value="' + (ts.gain == null ? 1 : ts.gain) + '"></label>' +
+      '<label class="chk"><input id="tsLoop" type="checkbox"' + (ts.loop ? ' checked' : '') + '><span>循环</span></label>' +
+      '</div>',
+      [{ label: '取消', on: closeDlg },
+       { label: '移除绑定', on: function () { applyTrackSample(Number($('tsTrack').value), null); } },
+       { label: '应用', cls: 'primary', on: function () {
+           var source = ($('tsSrc').value || '').trim();
+           if (!source) { hint('采样路径不能为空', true); return; }
+           applyTrackSample(Number($('tsTrack').value), { source: source,
+             root_pitch: parseInt($('tsRoot').value, 10),
+             gain: Number($('tsGain').value),
+             loop: $('tsLoop').checked });
+         } }]);
+  }
+
+  function applyTrackSample(track, spec) {
+    var body = { piece: state.doc.id, track: track };
+    if (spec) { body.source = spec.source; body.root_pitch = spec.root_pitch;
+                body.gain = spec.gain; body.loop = spec.loop; }
+    else body.remove = true;
+    fetch('/api/track-samples', { method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body) }).then(function (r) {
+        return r.json().then(function (j) { return { ok: r.ok, j: j }; });
+      }).then(function (res) {
+        if (!res.ok) { hint('轨采样失败：' + (res.j.detail || res.j.error || '未知错误'), true); return; }
+        if (spec) state.trackSamples[String(track)] = res.j.binding;
+        else delete state.trackSamples[String(track)];
+        _trackBufs = {};
+        preloadTrackSamples();
+        closeDlg();
+        hint(spec ? ('轨 ' + track + ' 已绑定采样') : ('轨 ' + track + ' 已移除采样'));
+      }).catch(function () { hint('轨采样请求失败（本地服务不可达？）', true); });
+  }
+  function escAttr(value) {
+    return esc(String(value == null ? '' : value));
+  }
+
+
+  function importAudioFile(file) {
+    return fetch('/api/import-sample?name=' + encodeURIComponent(file.name), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/octet-stream' },
+      body: file
+    }).then(function (r) {
+      return r.json().then(function (j) { return { ok: r.ok, j: j }; });
+    }).then(function (res) {
+      if (!res.ok) {
+        hint('导入音频失败：' + (res.j.detail || res.j.error || '未知错误'), true);
+        return null;
+      }
+      hint('已导入 ' + res.j.source + '；可在「采样…」或「轨采样…」中选择');
+      var dl = $('smpList');
+      if (dl) dl.innerHTML = '';
+      if ($('dlg') && !$('dlg').hidden) fillSampleList();
+      return res.j.source;
+    }).catch(function (err) { hint('导入音频失败：' + err.message, true); return null; });
+  }
+  function fillSampleList() {
+    var dl = $('smpList');
+    if (!dl) return;
+    fetch('/api/samples').then(function (r) { return r.json(); })
+      .then(function (j) {
+        if (!j || !j.files) return;
+        dl.innerHTML = '';
+        j.files.slice(0, 200).forEach(function (f) {
+          var o = document.createElement('option');
+          o.value = f;
+          dl.appendChild(o);
+        });
+      }).catch(function () {});
+  }
+  function openSampleDlg() {
+    fillSampleList();
+    if (!state.doc) return;
+    var ids = Object.keys(state.selected);
+    if (!ids.length) { hint('先选中音符，再绑定采样', true); return; }
+    var first = state.sampleBindings[ids[0]] || {};
+    var src = first.source || 'samples/kick.wav';
+    var gain = first.gain == null ? 1 : first.gain;
+    var shift = first.pitch_shift_semitones || 0;
+    var loop = !!first.loop;
+    openDlg('采样绑定（' + ids.length + ' 个音符）',
+      '<div class="smpform">' +
+      '<label>采样路径（music root 内）<input id="smpSrc" list="smpList" value="' + escAttr(src) + '"></label>' +
+      '<label>音量（0–2）<input id="smpGain" type="number" step="0.05" min="0" max="2" value="' + gain + '"></label>' +
+      '<label>移调（半音）<input id="smpShift" type="number" step="1" min="-24" max="24" value="' + shift + '"></label>' +
+      '<label class="chk"><input id="smpLoop" type="checkbox"' + (loop ? ' checked' : '') + '><span>循环</span></label>' +
+      '</div>',
+      [{ label: '取消', on: closeDlg },
+       { label: '移除绑定', on: function () { applySample(ids, null); } },
+       { label: '应用', cls: 'primary', on: function () {
+           var source = ($('smpSrc').value || '').trim();
+           if (!source) { hint('采样路径不能为空', true); return; }
+           applySample(ids, { source: source,
+             gain: Number($('smpGain').value),
+             pitch_shift_semitones: parseInt($('smpShift').value, 10) || 0,
+             loop: $('smpLoop').checked });
+         } }]);
+  }
+
+  function applySample(ids, spec) {
+    var jobs = ids.map(function (id) {
+      var body = { piece: state.doc.id, note_id: id };
+      if (spec) {
+        body.source = spec.source;
+        body.gain = spec.gain;
+        body.pitch_shift_semitones = spec.pitch_shift_semitones;
+        body.loop = spec.loop;
+      } else {
+        body.remove = true;
+      }
+      return fetch('/api/sample-bindings', { method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body) }).then(function (r) {
+          return r.json().then(function (j) { return { id: id, ok: r.ok, j: j }; });
+        });
+    });
+    Promise.all(jobs).then(function (rows) {
+      var ok = rows.filter(function (x) { return x.ok; });
+      var bad = rows.filter(function (x) { return !x.ok; });
+      ok.forEach(function (x) {
+        if (spec) state.sampleBindings[x.id] = x.j.binding;
+        else delete state.sampleBindings[x.id];
+      });
+      if (ok.length) {
+        _sampleCache = {};
+        drawAll();
+      }
+      if (bad.length) {
+        hint('部分失败：' + (bad[0].j.detail || bad[0].j.error || '未知错误') +
+             '（已成功 ' + ok.length + ' / ' + rows.length + '）', true);
+        return;
+      }
+      closeDlg();
+      hint(spec ? ('已绑定 ' + ids.length + ' 个音符的采样') : '已移除采样绑定');
+    }).catch(function () { hint('绑定请求失败（本地服务不可达？）', true); });
+  }
+
 
   // ───────────── AI 提案：先试听改前/改后，由人决定是否另存 ─────────────
   var proposalAudio = null, proposalTimer = null, proposalPollTimer = null;
@@ -2528,17 +3480,63 @@
         title.appendChild(strong); title.appendChild(status); head.appendChild(title);
         var summary = document.createElement('p'); summary.textContent = p.summary; head.appendChild(summary);
         var counts = document.createElement('small');
-        counts.textContent = '变更：新增 ' + p.counts.added + ' · 更新 ' + p.counts.updated + ' · 删除 ' + p.counts.deleted;
+        counts.textContent = '变更：新增 ' + p.counts.added + ' · 更新 ' + p.counts.updated +
+                             ' · 删除 ' + p.counts.deleted + ' · 轨道 ' + (p.counts.track_edits || 0);
         head.appendChild(counts); root.appendChild(head);
-        var d = document.createElement('div'); d.className = 'proposal-diff';
-        [['改前', p.preview.before], ['改后', p.preview.after]].forEach(function (entry) {
-          var section = document.createElement('section');
-          var h = document.createElement('h3'); h.textContent = '试听 ' + entry[0]; section.appendChild(h);
-          var play = document.createElement('button'); play.textContent = '▶ 播放' + entry[0];
-          play.onclick = function () { playProposalNotes(entry[1]); }; section.appendChild(play);
-          proposalNoteList(section, entry[1]); d.appendChild(section);
-        });
-        root.appendChild(d);
+        var tc = (p.preview && p.preview.track_changes) || [];
+        if (tc.length) {
+          var tbox = document.createElement('div'); tbox.className = 'proposal-tracks';
+          var th = document.createElement('h3'); th.textContent = '轨道变更'; tbox.appendChild(th);
+          tc.forEach(function (t) {
+            var row = document.createElement('div'); row.className = 'proposal-note';
+            var bits = Object.keys(t.changes).map(function (k) {
+              return k + ': ' + t.changes[k][0] + ' → ' + t.changes[k][1];
+            });
+            row.textContent = '轨 ' + t.index + ' · ' + bits.join(' · ');
+            tbox.appendChild(row);
+          });
+          root.appendChild(tbox);
+        }
+        var cc = (p.preview && p.preview.cc_changes) || [];
+        if (cc.length) {
+          var cbox = document.createElement('div'); cbox.className = 'proposal-tracks';
+          var ch = document.createElement('h3'); ch.textContent = 'CC 变更'; cbox.appendChild(ch);
+          cc.forEach(function (c) {
+            var row = document.createElement('div'); row.className = 'proposal-note';
+            row.textContent = '轨 ' + c.track + ' · CC ' + c.controller + ' · ' +
+                             c.before_points + ' → ' + c.after_points + ' 个点';
+            cbox.appendChild(row);
+          });
+          root.appendChild(cbox);
+        }
+        var meta = (p.preview && p.preview.meta_changes) || {};
+        var metaKeys = Object.keys(meta);
+        if (metaKeys.length) {
+          var mbox = document.createElement('div'); mbox.className = 'proposal-tracks';
+          var mh = document.createElement('h3'); mh.textContent = '元信息变更'; mbox.appendChild(mh);
+          metaKeys.forEach(function (k) {
+            var row = document.createElement('div'); row.className = 'proposal-note';
+            var m = meta[k];
+            row.textContent = (m.before_bpm != null)
+              ? (k + ': ' + m.before_bpm + ' → ' + m.after_bpm + ' BPM')
+              : (k + ': ' + m.before + ' → ' + m.after);
+            mbox.appendChild(row);
+          });
+          root.appendChild(mbox);
+        }
+        var hasNotes = ((p.preview && p.preview.before) || []).length ||
+                       ((p.preview && p.preview.after) || []).length;
+        if (hasNotes) {
+          var d = document.createElement('div'); d.className = 'proposal-diff';
+          [['改前', p.preview.before], ['改后', p.preview.after]].forEach(function (entry) {
+            var section = document.createElement('section');
+            var h = document.createElement('h3'); h.textContent = '试听 ' + entry[0]; section.appendChild(h);
+            var play = document.createElement('button'); play.textContent = '▶ 播放' + entry[0];
+            play.onclick = function () { playProposalNotes(entry[1]); }; section.appendChild(play);
+            proposalNoteList(section, entry[1]); d.appendChild(section);
+          });
+          root.appendChild(d);
+        }
         var note = document.createElement('p'); note.className = 'proposal-warning';
         note.textContent = '仅试听变更附近的 8 秒简易音色；接受后另存的是完整 MIDI，真实音色以音源渲染为准。';
         root.appendChild(note);
@@ -2757,8 +3755,9 @@
     $('dlgBody').addEventListener('click', onMetaClick);
   }
   function onMetaInput(ev) {
+    if (!_metaDraft) return;
     var tr = ev.target.closest('tr');
-    if (!tr || !tr.dataset.kind) return;
+    if (!tr || !tr.dataset.kind || !ev.target.dataset.f) return;
     var kind = tr.dataset.kind, i = +tr.dataset.i, f = ev.target.dataset.f;
     var list = kind === 'tempo' ? _metaDraft.tempo
       : kind === 'sig' ? _metaDraft.time_signatures : _metaDraft.markers;
@@ -2767,14 +3766,19 @@
       : (f === 'bpm' ? +ev.target.value : parseInt(ev.target.value, 10) || 0);
   }
   function onMetaClick(ev) {
+    if (!_metaDraft) return;
     var b = ev.target.closest('button');
     if (!b) return;
+    // 这个监听挂在复用的 #dlgBody 上：别把别的对话框的按钮当成本对话框的
+    var tr = ev.target.closest('tr');
+    var metaRow = !!(tr && tr.dataset.kind);
+    var isAdd = b.id === 'addTempo' || b.id === 'addSig' || b.id === 'addMark';
+    if (!isAdd && !(b.dataset.del && metaRow)) return;
     var at = Math.max(0, Math.round(snapTick(secToTick(state.playT))));
     if (b.id === 'addTempo') { _metaDraft.tempo.push({ tick: at, bpm: 120 }); renderMeta(); return; }
     if (b.id === 'addSig') { _metaDraft.time_signatures.push({ tick: at, num: 4, den: 4 }); renderMeta(); return; }
     if (b.id === 'addMark') { _metaDraft.markers.push({ tick: at, text: 'mark' }); renderMeta(); return; }
-    if (!b.dataset.del) return;
-    var tr = ev.target.closest('tr');
+    if (!b.dataset.del || !metaRow) return;
     var kind = tr.dataset.kind, i = +tr.dataset.i;
     var list = kind === 'tempo' ? _metaDraft.tempo
       : kind === 'sig' ? _metaDraft.time_signatures : _metaDraft.markers;
@@ -2818,17 +3822,20 @@
         $('stemList').textContent = '失败：' + (res.detail || res.error);
         return;
       }
-      var html = '';
-      if (res.mix_url) {
-        html += '<div class="stemrow"><b>混缩</b><audio controls src="' + res.mix_url +
-          '"></audio><a href="' + res.mix_url + '" download>下载</a></div>';
+      var list = $('stemList');
+      list.innerHTML = '';
+      function addRow(label, url) {
+        var row = document.createElement('div'); row.className = 'stemrow';
+        var name = document.createElement('span'); name.textContent = label;
+        row.appendChild(name);
+        var audio = document.createElement('audio'); audio.controls = true;
+        audio.src = url; row.appendChild(audio);
+        var link = document.createElement('a'); link.href = url; link.download = '';
+        link.textContent = '下载'; row.appendChild(link);
+        list.appendChild(row);
       }
-      res.stems.forEach(function (s) {
-        html += '<div class="stemrow"><span>' + esc(s.name) + '</span>' +
-          '<audio controls src="' + s.url + '"></audio>' +
-          '<a href="' + s.url + '" download>下载</a></div>';
-      });
-      $('stemList').innerHTML = html;
+      if (res.mix_url) addRow('混缩', res.mix_url);
+      res.stems.forEach(function (s) { addRow(s.name, s.url); });
     }).catch(function (e) { $('stemList').textContent = '失败：' + e.message; });
   }
 
@@ -2841,15 +3848,21 @@
           $('verList').textContent = '这份曲子还没有另存版本。';
           return;
         }
-        $('verList').innerHTML = res.versions.slice().reverse().map(function (v) {
+        var list = $('verList');
+        list.innerHTML = '';
+        res.versions.slice().reverse().forEach(function (v) {
           var dt = new Date(v.at * 1000);
           var c = v.counts || {};
-          return '<div><span class="t">' + dt.toLocaleString() + ' · 改' + (c.updated || 0) +
+          var row = document.createElement('div');
+          var span = document.createElement('span'); span.className = 't';
+          span.textContent = dt.toLocaleString() + ' · 改' + (c.updated || 0) +
             ' 增' + (c.added || 0) + ' 删' + (c.deleted || 0) +
             (c.cc_tracks ? ' cc' + c.cc_tracks : '') +
-            (c.meta_events ? ' meta' + c.meta_events : '') + '</span>' +
-            '<button data-open="' + esc(v.piece_id) + '">打开</button></div>';
-        }).join('');
+            (c.meta_events ? ' meta' + c.meta_events : '');
+          var button = document.createElement('button');
+          button.dataset.open = v.piece_id; button.textContent = '打开';
+          row.appendChild(span); row.appendChild(button); list.appendChild(row);
+        });
         $('verList').addEventListener('click', function (ev) {
           var b = ev.target.closest('button[data-open]');
           if (!b) return;
@@ -2953,6 +3966,28 @@
   // ───────────── 简易实时试听（WebAudio，不依赖音源） ─────────────
   function rtNote(n, at) {
     if (!_actx) return;
+    var ts = state.trackSamples[String(n.track)];
+    if (ts && ts.url) {
+      var key = trackSampleKey(ts), buf = _trackBufs[key];
+      if (buf) {
+        var src = _actx.createBufferSource(), g = _actx.createGain();
+        var root = ts.root_pitch == null ? 60 : ts.root_pitch;
+        var rate = Math.pow(2, ((n.pitch - root) + (ts.pitch_shift_semitones || 0)) / 12);
+        src.buffer = buf;
+        src.playbackRate.value = rate;
+        src.loop = !!ts.loop;
+        var dur = Math.max(0.05, Math.min(Math.min(4, n.dur), buf.duration / rate));
+        var peak = Math.min(0.13, 0.015 + (n.vel / 127) * 0.12) * (ts.gain == null ? 1 : ts.gain);
+        g.gain.setValueAtTime(0.0001, at);
+        g.gain.linearRampToValueAtTime(peak, at + 0.008);
+        g.gain.exponentialRampToValueAtTime(0.0001, at + dur);
+        src.connect(g); g.connect(_actx.destination);
+        src.start(at, Math.max(0, ts.offset_sec || 0));
+        if (!src.loop) src.stop(at + dur + 0.05);
+        state.rtOsc.push(src);
+        return;
+      }
+    }
     var o = _actx.createOscillator(), g = _actx.createGain();
     o.type = 'triangle';
     o.frequency.value = 440 * Math.pow(2, (n.pitch - 69) / 12);
@@ -2986,7 +4021,7 @@
     allTracks().forEach(function (t) {
       if (!isAudible(t)) return;
       t.notes.forEach(function (n) {
-        list.push({ start: n[0], pitch: n[2], vel: n[3], dur: n[1] });
+        list.push({ start: n[0], pitch: n[2], vel: n[3], dur: n[1], track: t.index });
       });
     });
     list.sort(function (a, b) { return a.start - b.start; });
@@ -3281,11 +4316,15 @@
     while (log.children.length > 160) log.removeChild(log.firstChild);
   }
   function pollRoom() {
+    if (state.chatPolling) return;              // 上一次轮询还没回来：不叠加
+    state.chatPolling = true;
+    function done() { state.chatPolling = false; }
     fetch('/api/room?since=' + chatSeq).then(function (r) { return r.json(); }).then(function (res) {
-      if (!res.ok) return;
+      if (!res.ok) { done(); return; }
       $('chatState').textContent = '已连接';
       $('chatState').className = 'ok';
       (res.messages || []).forEach(function (m) {
+        if (m.seq <= chatSeq) return;           // 同一条消息不重复上屏
         chatSeq = Math.max(chatSeq, m.seq);
         appendMsg(m);
         if (m.payload && m.payload.show) {
@@ -3295,9 +4334,11 @@
           else hint('AI 想让窗口切到「' + want + '」，但曲库里没有', true);
         }
       });
+      done();
     }).catch(function () {
       $('chatState').textContent = '断线';
       $('chatState').className = '';
+      done();
     });
   }
   function startChat() {
@@ -3355,13 +4396,14 @@
   // ───────────── 重载 ─────────────
   function reloadMidi() {
     if (!state.doc) return;
+    if (!confirmDiscard('重新读取')) return;
     hint('重新读取 MIDI …');
     fetch('/api/reload?id=' + encodeURIComponent(state.doc.id))
       .then(function (r) { return r.json(); })
       .then(function (res) {
         if (res.error) { hint('重载失败：' + res.error, true); return; }
         var id = state.doc.id;
-        return selectPiece(id).then(function () {
+        return selectPiece(id, { force: true }).then(function () {
           hint('已重载：' + res.note_count + ' 音符，' + res.tracks + ' 轨，' +
                res.duration.toFixed(1) + ' 秒');
         });
@@ -3371,8 +4413,11 @@
   // ───────────── 写完即刷新（无 SSE，用廉价的 rev 轮询） ─────────────
   var _lastRev = null, _revTimer = null;
   function pollRev() {
+    if (state.revPolling) return;
+    state.revPolling = true;
+    function done() { state.revPolling = false; }
     fetch('/api/rev').then(function (r) { return r.json(); }).then(function (res) {
-      if (!res || !res.files) return;
+      if (!res || !res.files) { done(); return; }
       if (state.doc) {
         var cur = res.files[state.doc.id];
         if (cur && state.doc.rev && cur !== state.doc.rev) {
@@ -3393,7 +4438,8 @@
         loadPieces(state.doc && state.doc.id);
       }
       _lastRev = res.rev;
-    }).catch(function () {});
+      done();
+    }).catch(function () { done(); });
   }
   function startRevPoll() {
     pollRev();
@@ -3405,7 +4451,11 @@
   function updateStats() {
     var d = state.doc;
     if (!d) return;
-    $('statNotes').innerHTML = '音符 <b>' + d.note_count + '</b>';
+    // 本地重算：编辑后 d.note_count 还是载入时的旧值
+    var total = 0;
+    allTracks().forEach(function (t) { total += t.notes.length; });
+    d.note_count = total;
+    $('statNotes').innerHTML = '音符 <b>' + total + '</b>';
     $('statDur').innerHTML = '时长 <b>' + fmtTime(d.duration) + '</b>';
     $('statOffset').textContent = '偏移 ' + (state.offset >= 0 ? '+' : '') +
       state.offset.toFixed(2) + 's';
@@ -3439,7 +4489,7 @@
     $('btnStop').onclick = function () { stopAt(0); };
     $('volume').oninput = function () { audio.volume = this.value / 100; };
     audio.volume = 0.85;
-    $('zoomX').oninput = function () { state.pps = +this.value; layout(); drawAll(); updateSel(); };
+    $('zoomX').oninput = function () { state.ppsWanted = +this.value; state.pps = +this.value; layout(); drawAll(); updateSel(); };
     $('zoomY').oninput = function () { state.rowH = +this.value; layout(); drawAll(); updateSel(); };
     $('btnFit').onclick = fitAll;
     $('btnLoop').onclick = toggleLoop;
@@ -3506,6 +4556,21 @@
     $('btnMixer').onclick = openMixer;
     $('btnMeta').onclick = openMeta;
     $('btnStems').onclick = openStems;
+    $('btnMark').onclick = function () { toggleMarkerComposer(); };
+    $('markerFilter').onchange = function () {
+      state.markerFilter = this.value;
+      renderAnnotations();
+    };
+    $('btnMarkerRefresh').onclick = function () { refreshAnnotations(); };
+    $('btnMarkerSubmit').onclick = submitMarker;
+    $('btnMarkerCancel').onclick = function () { toggleMarkerComposer(false); };
+    $('markerText').addEventListener('keydown', function (ev) {
+      if (ev.key === 'Enter' && (ev.ctrlKey || ev.metaKey)) {
+        ev.preventDefault(); submitMarker();
+      } else if (ev.key === 'Escape') {
+        ev.preventDefault(); toggleMarkerComposer(false);
+      }
+    });
     $('btnVersions').onclick = openVersions;
     $('btnProposals').onclick = showProposals;
     $('dlgClose').onclick = closeDlg;
@@ -3518,6 +4583,13 @@
     $('btnPasteNotes').onclick = pasteNotes;
     $('btnDupNotes').onclick = function () { duplicateSelected(currentGridTicks()); };
     $('btnDelNotes').onclick = removeSelected;
+    $('btnSample').onclick = openSampleDlg;
+    $('btnTrackSample').onclick = openTrackSampleDlg;
+    $('btnImportAudio').onclick = function () { $('audioFile').click(); };
+    $('audioFile').onchange = function () {
+      Array.prototype.forEach.call(this.files || [], importAudioFile);
+      this.value = '';
+    };
 
     $('btnSelAll').onclick = function () {
       if (!state.doc) return;
@@ -3601,9 +4673,19 @@
       this.value = '';
       try { handleMore(v); } catch (e) { hint('操作失败：' + e.message, true); }
     };
-    $('btnHelp').onclick = function () { $('help').hidden = false; };
-    $('btnHelpClose').onclick = function () { $('help').hidden = true; };
-    $('help').onclick = function (ev) { if (ev.target === $('help')) $('help').hidden = true; };
+    $('btnHelp').onclick = function () {
+      state._helpReturn = document.activeElement;
+      $('help').hidden = false;
+      try { $('btnHelpClose').focus(); } catch (e) {}
+    };
+    $('btnHelpClose').onclick = function () {
+      $('help').hidden = true;
+      if (state._helpReturn && state._helpReturn.focus) {
+        try { state._helpReturn.focus(); } catch (e) {}
+      }
+      state._helpReturn = null;
+    };
+    $('help').onclick = function (ev) { if (ev.target === $('help')) $('btnHelpClose').click(); };
 
     $('btnChatSend').onclick = function () { sendChat(false); };
     $('btnChatSel').onclick = function () { sendChat(true); };
@@ -3613,6 +4695,20 @@
 
     document.addEventListener('keydown', function (ev) {
       var tag = (ev.target && ev.target.tagName) || '';
+      // 有模态框打开时：只处理 Escape 与 Tab 焦点陷阱，其余快捷键不作用于背景
+      var dlgOpen = !$('dlg').hidden, helpOpen = !$('help').hidden;
+      if (dlgOpen || helpOpen) {
+        if (ev.key === 'Escape') {
+          ev.preventDefault();
+          if (dlgOpen) closeDlg(); else $('btnHelpClose').click();
+          return;
+        }
+        if (ev.key === 'Tab') {
+          trapFocus(ev, dlgOpen ? $('dlg') : $('help'));
+          return;
+        }
+        return;
+      }
       if (tag === 'TEXTAREA' || tag === 'INPUT' || tag === 'SELECT') return;
       var mod = ev.ctrlKey || ev.metaKey;
       if (mod && ev.key.toLowerCase() === 'z') {
@@ -3628,6 +4724,9 @@
       if (ev.key === 'Delete' || ev.key === 'Backspace') { ev.preventDefault(); removeSelected(); return; }
       if (ev.key === 'q' || ev.key === 'Q') { runOp('quantize', {}); return; }
       if (ev.key === 'r' || ev.key === 'R') { toggleRecord(); return; }
+      if (ev.shiftKey && !mod && (ev.key === 'M' || ev.key === 'm')) {
+        ev.preventDefault(); toggleMarkerComposer(); return;
+      }
       if (ev.key === 'm' || ev.key === 'M') {
         var mc = $('metroChk'); mc.checked = !mc.checked;
         mc.dispatchEvent(new Event('change'));
@@ -3635,12 +4734,13 @@
       }
       if (ev.key === 'l' || ev.key === 'L') { toggleLoop(); return; }
       if (ev.key === 'f' || ev.key === 'F') { fitAll(); return; }
-      if (ev.key === '?') { $('help').hidden = !$('help').hidden; return; }
+      if (ev.key === '?') { $('help').hidden ? $('btnHelp').click() : $('btnHelpClose').click(); return; }
       if (ev.code === 'Space') { ev.preventDefault(); play(); return; }
       if (ev.key === 'Home') { stopAt(0); return; }
       if (ev.key === 'Escape') {
+        if (!$('markerComposer').hidden) { toggleMarkerComposer(false); return; }
         state.sel = null; state.selected = {}; updateSel(); drawAll();
-        $('help').hidden = true; return;
+        return;
       }
       if (ev.key === 'ArrowUp' || ev.key === 'ArrowDown') {
         var dir = ev.key === 'ArrowUp' ? 1 : -1;
@@ -3668,10 +4768,27 @@
     document.addEventListener('dragover', function (e) { e.preventDefault(); });
     document.addEventListener('drop', function (e) {
       e.preventDefault();
-      var f = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0];
-      if (!f) return;
-      var ext = f.name.slice(f.name.lastIndexOf('.') + 1).toLowerCase();
-      if (ext !== 'mid' && ext !== 'midi') { hint('只支持 MIDI 文件', true); return; }
+      var files = Array.prototype.slice.call(
+        (e.dataTransfer && e.dataTransfer.files) || []);
+      if (!files.length) return;
+      var audioExt = ['wav', 'mp3', 'ogg', 'flac', 'm4a'];
+      files.forEach(function (f) {
+        var x = f.name.slice(f.name.lastIndexOf('.') + 1).toLowerCase();
+        if (audioExt.indexOf(x) >= 0) importAudioFile(f);
+      });
+      var midi = null;
+      for (var i = 0; i < files.length; i++) {
+        var ext = files[i].name.slice(files[i].name.lastIndexOf('.') + 1).toLowerCase();
+        if (ext === 'mid' || ext === 'midi') { midi = files[i]; break; }
+      }
+      if (!midi) {
+        if (!files.some(function (f) {
+          var x = f.name.slice(f.name.lastIndexOf('.') + 1).toLowerCase();
+          return audioExt.indexOf(x) >= 0;
+        })) hint('只支持 MIDI 或音频文件', true);
+        return;
+      }
+      var f = midi;
       f.arrayBuffer().then(function (buf) {
         return fetch('/api/upload?name=' + encodeURIComponent(f.name), {
           method: 'POST',
@@ -3685,9 +4802,49 @@
     });
   }
 
+  // 外部（MCP/HTTP/CLI）改绑后，窗口 regains focus 时刷新绑定，不必手动重载。
+  window.addEventListener('focus', function () {
+    if (!state.doc) return;
+    var pid = state.doc.id;
+    fetch('/api/sample-bindings?piece=' + encodeURIComponent(pid))
+      .then(function (r) { return r.json(); })
+      .then(function (j) {
+        // Ignore a stale response if the user switched pieces meanwhile.
+        if (!state.doc || state.doc.id !== pid) return;
+        if (!j || !j.bindings) return;
+        state.sampleBindings = j.bindings;
+        _sampleCache = {};
+        drawAll();
+      }).catch(function () {});
+    fetch('/api/track-samples?piece=' + encodeURIComponent(pid))
+      .then(function (r) { return r.json(); })
+      .then(function (j) {
+        if (!state.doc || state.doc.id !== pid) return;
+        if (!j || !j.bindings) return;
+        state.trackSamples = j.bindings;
+        _trackBufs = {};
+        preloadTrackSamples();
+      }).catch(function () {});
+  });
   // 给自动化 / agent 留一个只读+试音的钩子（不改变任何默认行为）
   window.__studioTest = {
     state: state,
+    // 标记：纯格式化函数 + 列表刷新，方便无浏览器时单独验证
+    // 端到端测试（tools/e2e_playwright.mjs）需要的内部钩子：都是本文件里已有的函数
+    layout: layout,
+    stepPlayhead: stepPlayhead,
+    metroSchedule: metroSchedule,
+    updateStats: updateStats,
+    hitTest: hitTest,
+    barBeatAt: barBeatAt,
+    fmtBarBeat: fmtBarBeat,
+    fmtBarBeatSpan: fmtBarBeatSpan,
+    markerSpanLabel: markerSpanLabel,
+    markerKeyLabel: markerKeyLabel,
+    markerChordLabel: markerChordLabel,
+    markerStatusLabel: markerStatusLabel,
+    markerSelectionInfo: markerSelectionInfo,
+    refreshAnnotations: refreshAnnotations,
     midiNoteOn: midiNoteOn,
     midiNoteOff: midiNoteOff,
     collectPatch: collectPatch,
@@ -3696,6 +4853,13 @@
     secToTick: secToTick,
     saveProjectSettings: saveProjectSettings
   };
+
+  // 有未保存改动时别让关窗口/刷新悄悄丢掉
+  window.addEventListener('beforeunload', function (e) {
+    if (!state.dirty) return;
+    e.preventDefault();
+    e.returnValue = '';
+  });
 
   // ───────────── 启动 ─────────────
   bind();

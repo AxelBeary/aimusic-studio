@@ -32,6 +32,23 @@ import mido
 
 from .instruments import is_drum_channel, program_category, program_name
 
+
+def _scan_notes(track, ti: int):
+    """Deferred import: edit.py imports this module, so importing it at module
+    scope would be circular.  The pairing rule itself lives in edit.scan_track
+    so that the reader and the writer can never drift apart again."""
+    from .edit import scan_track
+    return scan_track(track, ti)
+
+
+def note_id(track_index: int, start_tick: int, pitch: int, channel: int,
+            occurrence: int) -> str:
+    """Same id scheme as the writer (edit.note_id).  Re-exported here so the
+    browser document and the patch path cannot disagree about identity."""
+    from .edit import note_id as _note_id
+    return _note_id(track_index, start_tick, pitch, channel, occurrence)
+
+
 # 与既有 pianoroll.png 的配色保持一致，用户一眼认得
 COLORS = [
     '#f0f0f0', '#78dcff', '#ffff78', '#ffc850', '#78ff8c', '#ff8c3c',
@@ -154,7 +171,7 @@ def _bars(time_sigs, tempos, tpb, t2s, duration):
     max_bars = 20000
     for i, (sec, num, den, tick) in enumerate(time_sigs):
         nxt = ticks[i + 1] if i + 1 < len(ticks) else None
-        bar_ticks = max(1, int(round(tpb * num * 4 / max(1, den))))
+        bar_ticks = max(1, round(tpb * num * 4 / max(1, den)))
         t = tick
         while len(bars) < max_bars:
             if nxt is not None and t >= nxt:
@@ -172,17 +189,15 @@ def _bars(time_sigs, tempos, tpb, t2s, duration):
 
 
 def _track_info(tr, ti, t2s, tpb):
-    tick, open_notes = 0, {}
-    notes, warnings = [], []
+    warnings: list[str] = []
     programs: dict[int, int] = {}
     controls: dict[int, dict[int, int]] = {}
     # full CC / pitch-bend lanes: {"7": [[tick, value], ...], "PB": [[tick, 8192], ...]}
     lanes: dict[str, list[list[int]]] = {}
     name = tr.name or ''
-    last_event_tick = 0
-    for mi, msg in enumerate(tr):
+    tick = 0
+    for msg in tr:
         tick += msg.time
-        last_event_tick = tick
         if msg.type == 'program_change':
             programs[msg.channel] = msg.program
         elif msg.type == 'control_change':
@@ -199,28 +214,22 @@ def _track_info(tr, ti, t2s, tpb):
                 lane[-1][1] = val
             else:
                 lane.append([int(tick), val])
-        elif msg.type == 'note_on' and msg.velocity > 0:
-            key = (msg.channel, msg.note)
-            if key in open_notes:
-                st, vel, oi, och = open_notes[key]
-                if tick > st:
-                    notes.append((st, tick, msg.note, vel, oi, och))
-                warnings.append(f'tr{ti}: overlapping {msg.note} at tick {tick} '
-                                f'(previous one truncated)')
-            open_notes[key] = (tick, msg.velocity, mi, msg.channel)
-        elif _is_off(msg):
-            key = (msg.channel, msg.note)
-            if key in open_notes:
-                st, vel, oi, och = open_notes.pop(key)
-                if tick > st:
-                    notes.append((st, tick, msg.note, vel, oi, och))
-                else:
-                    warnings.append(f'tr{ti}: zero-length note {msg.note} at tick {tick}')
-    for (ch, pitch), (st, vel, oi, och) in open_notes.items():
-        end = max(last_event_tick, tick)
-        if end > st:
-            notes.append((st, end, pitch, vel, oi, och))
-        warnings.append(f'tr{ti}: unterminated note {pitch} at tick {st} (extended)')
+
+    # Notes come from the ONE pairing rule shared with the writer
+    # (edit.scan_track): LIFO, nothing dropped.  This used to be a second,
+    # disagreeing implementation that truncated overlapping notes and discarded
+    # zero-length ones, which is why the writer had to refuse edits.
+    recs, _ = _scan_notes(tr, ti)
+    notes = []
+    for r in recs:
+        st, en = r['start_tick'], r['end_tick']
+        notes.append((st, en, r['pitch'], r['velocity'],
+                      note_id(ti, st, r['pitch'], r['channel'], r['occurrence']),
+                      r['channel']))
+        if r['off_index'] is None:
+            warnings.append(f'tr{ti}: unterminated note {r["pitch"]} at tick {st} (extended)')
+        if en == st:
+            warnings.append(f'tr{ti}: zero-length note {r["pitch"]} at tick {st} (kept)')
 
     if not notes:
         return None, warnings
@@ -280,10 +289,16 @@ def document(mid: mido.MidiFile) -> dict:
         if not info:
             continue
         packed = []
-        for st, en, pitch, vel, oi, _ch in sorted(info.pop('notes')):
+        # (start_tick, end_tick, pitch, velocity, id, channel) — the id is the
+        # stable one built in _track_info; do NOT rebuild it here, or the
+        # browser and the patch path would disagree about identity again.
+        for st, en, pitch, vel, nid, _ch in sorted(info.pop('notes')):
             s0, s1 = t2s(st), t2s(en)
+            # A zero-length note is legal and kept; the 0.01s floor is display
+            # only (a zero-width note would be invisible), the tick fields
+            # below stay exact so the note round-trips unchanged.
             packed.append([round(s0, 4), round(max(0.01, s1 - s0), 4),
-                           int(pitch), int(vel), f'{ti}:{oi}',
+                           int(pitch), int(vel), nid,
                            int(st), int(en - st)])
             max_sec = max(max_sec, s1)
         info['notes'] = packed

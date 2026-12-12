@@ -230,7 +230,7 @@ def test_invalid_proposals_leave_queue_and_files_unchanged(origin, music, invali
     elif invalid == 'delete-id':
         payload['patch']['deletes'] = ['99:99']
     else:
-        payload['patch']['track_edits'] = [{'index': 0, 'name': 'Strings'}]
+        payload['patch']['track_edits'] = [{'index': 0, 'channel': 99}]
     client_error(request(origin, '/api/proposals', payload), {400, 409, 422})
     queue = get(origin, '/api/proposals')
     assert queue['ok'] is True and queue['proposals'] == []
@@ -316,7 +316,14 @@ def test_accept_recovers_after_lineage_write_failure(origin, music, monkeypatch,
         assert [v['piece_id'] for v in history['versions']] == [body['proposal']['piece_id']]
 
 
-def test_note_edit_refuses_ambiguous_overlapping_same_pitch(tmp_path):
+def test_overlapping_same_pitch_notes_are_editable(tmp_path):
+    """Overlapping same-pitch notes are editable and stay independent.
+
+    This used to assert the opposite: the writer refused any id in an overlap
+    group because the reader and the writer paired the events differently.
+    With one shared pairing rule (edit.scan_track) there is nothing to
+    reconcile, so each note can be edited on its own.
+    """
     source = tmp_path / 'overlap.mid'
     mid = mido.MidiFile(ticks_per_beat=480)
     tr = mid.add_track('Overlap')
@@ -328,16 +335,22 @@ def test_note_edit_refuses_ambiguous_overlapping_same_pitch(tmp_path):
     ])
     mid.save(source)
     doc = midi.build(source)
-    first = doc['tracks'][0]['notes'][0]
+    notes = doc['tracks'][0]['notes']
+    assert len(notes) == 2, 'both overlapping notes must survive parsing'
+    first, second = notes[0], notes[1]
+    assert first[4] != second[4], 'overlapping notes need distinct ids'
+
     from studio.edit import save_patch
-    second = doc['tracks'][0]['notes'][1]
-    with pytest.raises(ValueError, match='overlap ambiguously'):
-        save_patch(source, {'updates': [{'id': first[4], 'pitch': 62}]}, tmp_path / 'out.mid')
-    with pytest.raises(ValueError, match='overlap ambiguously'):
-        save_patch(source, {'updates': [{'id': second[4], 'duration_ticks': 600}]},
-                   tmp_path / 'out-second.mid')
-    assert not (tmp_path / 'out.mid').exists()
-    assert not (tmp_path / 'out-second.mid').exists()
+    out = tmp_path / 'out.mid'
+    save_patch(source, {'updates': [{'id': first[4], 'velocity': 99}]}, out)
+    assert out.exists()
+    after = midi.build(out)['tracks'][0]['notes']
+    by_id = {n[4]: n for n in after}
+    # the edited note changed, the other one did not
+    assert by_id[first[4]][3] == 99
+    assert by_id[second[4]][3] == second[3]
+    # editing one note of an overlap group must not drop the other
+    assert len(after) == 2
 
 
 def test_browser_patch_rejects_same_stat_replacement(origin, music):
@@ -367,6 +380,251 @@ def test_proposal_rejects_new_overlapping_note(origin):
     assert status == 400 and 'overlapping notes' in result['detail']
     assert get(origin, '/api/proposals')['proposals'] == []
 
+
+
+def test_patch_migrates_sample_bindings_with_the_new_version(origin, music):
+    doc = get(origin, '/api/piece/song')
+    old_id = doc['tracks'][0]['notes'][0][4]
+    binding = {'source': 'samples/kick.wav', 'gain': 1.0}
+    server.project.save_bindings(music.data, 'song', {old_id: binding})
+    status, result = request(origin, '/api/patch', {
+        'piece': 'song', 'base': doc['proposal_rev'],
+        'patch': {'updates': [{'id': old_id, 'pitch': 62}]}})
+    assert status == 200, result
+    new_id = result['id_map'][old_id]
+    assert new_id != old_id
+    assert server.project.load_bindings(music.data, result['piece_id']) == {
+        new_id: binding}
+
+
+def test_patch_drops_bindings_for_deleted_notes(origin, music):
+    doc = get(origin, '/api/piece/song')
+    old_id = doc['tracks'][0]['notes'][0][4]
+    server.project.save_bindings(music.data, 'song', {old_id: {'gain': 1.0}})
+    status, result = request(origin, '/api/patch', {
+        'piece': 'song', 'base': doc['proposal_rev'],
+        'patch': {'deletes': [old_id]}})
+    assert status == 200, result
+    assert result['deleted_ids'] == [old_id]
+    assert server.project.load_bindings(music.data, result['piece_id']) == {}
+
+
+
+def test_accepting_a_proposal_migrates_bindings(origin, music):
+    doc = get(origin, '/api/piece/song')
+    old_id = doc['tracks'][0]['notes'][0][4]
+    binding = {'source': 'samples/snare.wav', 'gain': 0.5}
+    server.project.save_bindings(music.data, 'song', {old_id: binding})
+    prop = propose(origin, {
+        'piece': 'song', 'base': doc['proposal_rev'], 'summary': 're-pitch',
+        'patch': {'updates': [{'id': old_id, 'pitch': 62}]}})
+    status, result = decide(origin, prop['id'], 'accept')
+    assert status == 200 and result['ok'] is True, result
+    accepted = result['proposal']
+    saved_doc = get(origin, '/api/piece/' + quote(accepted['piece_id']))
+    new_id = next(n[4] for t in saved_doc['tracks'] for n in t['notes']
+                  if n[2] == 62)
+    assert server.project.load_bindings(music.data, accepted['piece_id']) == {
+        new_id: binding}
+
+
+
+def test_patch_all_deleted_bindings_writes_no_sidecar(origin, music):
+    doc = get(origin, '/api/piece/song')
+    ids = [n[4] for t in doc['tracks'] for n in t['notes']]
+    server.project.save_bindings(
+        music.data, 'song', {nid: {'gain': 1.0} for nid in ids})
+    status, result = request(origin, '/api/patch', {
+        'piece': 'song', 'base': doc['proposal_rev'],
+        'patch': {'deletes': ids}})
+    assert status == 200, result
+    assert server.project.load_bindings(music.data, result['piece_id']) == {}
+    assert not list((music.data / 'projects').glob('edits_*.json'))
+
+
+def test_unplaceable_bindings_are_reported_not_dropped(origin, music):
+    doc = get(origin, '/api/piece/song')
+    old_id = doc['tracks'][0]['notes'][0][4]
+    unknown = '0:999:60:0:0'
+    server.project.save_bindings(music.data, 'song', {
+        old_id: {'gain': 1.0}, unknown: {'gain': 2.0}})
+    status, result = request(origin, '/api/patch', {
+        'piece': 'song', 'base': doc['proposal_rev'],
+        'patch': {'updates': [{'id': old_id, 'pitch': 62}]}})
+    assert status == 200, result
+    new_id = result['id_map'][old_id]
+    assert result['orphan_bindings'] == {unknown: {'gain': 2.0}}
+    assert server.project.load_bindings(music.data, result['piece_id']) == {
+        new_id: {'gain': 1.0}}
+
+
+
+
+@pytest.fixture
+def zero_origin(tmp_path):
+    mid = mido.MidiFile(ticks_per_beat=480)
+    track = mid.add_track('Zero')
+    track.append(mido.Message('note_on', note=60, velocity=80, time=0))
+    track.append(mido.Message('note_off', note=60, velocity=0, time=0))
+    track.append(mido.Message('note_on', note=64, velocity=80, time=480))
+    track.append(mido.Message('note_off', note=64, velocity=0, time=240))
+    mid.save(tmp_path / 'zero.mid')
+    paths = Paths(tmp_path, tmp_path / DATA_DIR_NAME, None, None)
+    with running_studio(paths) as url:
+        yield url
+
+
+def test_accepting_a_pitch_change_keeps_zero_length(zero_origin):
+    doc = get(zero_origin, '/api/piece/zero')
+    zero = next(n for t in doc['tracks'] for n in t['notes'] if n[6] == 0)
+    prop = propose(zero_origin, {
+        'piece': 'zero', 'base': doc['proposal_rev'], 'summary': 're-pitch',
+        'patch': {'updates': [{'id': zero[4], 'pitch': 62}]}})
+    status, result = decide(zero_origin, prop['id'], 'accept')
+    assert status == 200 and result['ok'] is True, result
+    saved = get(zero_origin, '/api/piece/' + quote(result['proposal']['piece_id']))
+    changed = next(n for t in saved['tracks'] for n in t['notes'] if n[2] == 62)
+    assert changed[6] == 0
+
+
+def test_accept_response_reports_orphan_bindings(origin, music):
+    doc = get(origin, '/api/piece/song')
+    old_id = doc['tracks'][0]['notes'][0][4]
+    unknown = '0:999:60:0:0'
+    server.project.save_bindings(music.data, 'song', {
+        old_id: {'gain': 1.0}, unknown: {'gain': 2.0}})
+    prop = propose(origin, {
+        'piece': 'song', 'base': doc['proposal_rev'], 'summary': 're-pitch',
+        'patch': {'updates': [{'id': old_id, 'pitch': 62}]}})
+    status, result = decide(origin, prop['id'], 'accept')
+    assert status == 200 and result['ok'] is True, result
+    accepted = result['proposal']
+    assert accepted['orphan_bindings'] == {unknown: {'gain': 2.0}}
+    assert server.project.load_bindings(music.data, accepted['piece_id']) == {
+        n[4]: {'gain': 1.0}
+        for t in get(origin, '/api/piece/' + quote(accepted['piece_id']))['tracks']
+        for n in t['notes'] if n[2] == 62}
+
+
+def test_binding_sidecar_rolls_back_when_publication_fails(origin, music, monkeypatch):
+    doc = get(origin, '/api/piece/song')
+    old_id = doc['tracks'][0]['notes'][0][4]
+    server.project.save_bindings(music.data, 'song', {old_id: {'gain': 1.0}})
+    def fail_link(*args, **kwargs):
+        raise OSError('simulated lineage failure')
+
+    monkeypatch.setattr(server.project, 'link', fail_link)
+    status, _ = request(origin, '/api/patch', {
+        'piece': 'song', 'base': doc['proposal_rev'],
+        'patch': {'updates': [{'id': old_id, 'pitch': 62}]}})
+    assert status == 500
+    assert list(music.edits.glob('*.mid')) == []
+    assert server.project.load_bindings(music.data, 'song') == {
+        old_id: {'gain': 1.0}}
+    assert not list((music.data / 'projects').glob('edits_*.json'))
+
+
+
+def test_propose_track_edit_and_accept(origin):
+    doc = get(origin, '/api/piece/song')
+    track = doc['tracks'][0]
+    prop = propose(origin, {
+        'piece': 'song', 'base': doc['proposal_rev'], 'summary': 'rename track',
+        'patch': {'track_edits': [{'index': track['index'], 'name': 'Keys',
+                                   'program': 4}]}})
+    assert prop['preview']['track_changes'][0]['index'] == track['index']
+    status, result = decide(origin, prop['id'], 'accept')
+    assert status == 200 and result['ok'] is True, result
+    saved = get(origin, '/api/piece/' + quote(result['proposal']['piece_id']))
+    changed = next(t for t in saved['tracks'] if t['index'] == track['index'])
+    assert changed['name'] == 'Keys' and changed['program'] == 4
+    assert saved['note_count'] == doc['note_count']
+
+
+
+def test_propose_meta_tempo_and_accept(origin):
+    doc = get(origin, '/api/piece/song')
+    prop = propose(origin, {
+        'piece': 'song', 'base': doc['proposal_rev'], 'summary': 'slow it down',
+        'patch': {'meta_edits': {'tempo': [{'tick': 0, 'bpm': 90}]}}})
+    assert prop['preview']['meta_changes']['tempo']['before_bpm'] == 120
+    assert prop['preview']['meta_changes']['tempo']['after_bpm'] == 90
+    status, result = decide(origin, prop['id'], 'accept')
+    assert status == 200 and result['ok'] is True, result
+    saved = get(origin, '/api/piece/' + quote(result['proposal']['piece_id']))
+    assert round(saved['tempos'][0][1]) == 90
+
+
+def test_proposal_meta_noop_is_rejected(origin):
+    doc = get(origin, '/api/piece/song')
+    bpm = doc['tempos'][0][1]
+    status, result = request(origin, '/api/proposals', {
+        'piece': 'song', 'base': doc['proposal_rev'], 'summary': 'same tempo',
+        'patch': {'meta_edits': {'tempo': [{'tick': 0, 'bpm': bpm}]}}})
+    assert status == 400 and 'no audible, track, CC or meta changes' in result['detail']
+
+
+def test_propose_cc_edit_and_accept(origin):
+    doc = get(origin, '/api/piece/song')
+    track = doc['tracks'][0]
+    prop = propose(origin, {
+        'piece': 'song', 'base': doc['proposal_rev'], 'summary': 'lower volume',
+        'patch': {'cc_edits': [{'index': track['index'], 'controller': 7,
+                                'points': [[0, 80]]}]}})
+    assert prop['preview']['cc_changes'][0]['controller'] == '7'
+    status, result = decide(origin, prop['id'], 'accept')
+    assert status == 200 and result['ok'] is True, result
+    saved = get(origin, '/api/piece/' + quote(result['proposal']['piece_id']))
+    changed = next(t for t in saved['tracks'] if t['index'] == track['index'])
+    assert changed['volume'] == 80
+
+
+
+def test_proposal_meta_malformed_entries_are_rejected(origin):
+    doc = get(origin, '/api/piece/song')
+    bad_patches = [
+        {'meta_edits': {'tempo': [123]}},
+        {'meta_edits': {'markers': [None]}},
+        {'meta_edits': {'tempo': [{'tick': 0}]}},
+        {'meta_edits': {'tempo': [{'tick': 0, 'bpm': 0}]}},
+        {'meta_edits': {'time_signatures': [{'numerator': 3, 'denominator': 0}]}},
+        {'meta_edits': {'key_signatures': [{'fifths': 9}]}},
+    ]
+    for patch in bad_patches:
+        status, result = request(origin, '/api/proposals', {
+            'piece': 'song', 'base': doc['proposal_rev'],
+            'summary': 'bad meta', 'patch': patch})
+        assert status == 400, (patch, result)
+    assert get(origin, '/api/proposals')['proposals'] == []
+
+def test_proposal_meta_and_cc_validation(origin):
+    doc = get(origin, '/api/piece/song')
+    bad_meta = request(origin, '/api/proposals', {
+        'piece': 'song', 'base': doc['proposal_rev'], 'summary': 'bad key',
+        'patch': {'meta_edits': {'swing': []}}})
+    assert bad_meta[0] == 400
+    bad_cc = request(origin, '/api/proposals', {
+        'piece': 'song', 'base': doc['proposal_rev'], 'summary': 'bad cc',
+        'patch': {'cc_edits': [{'index': 0, 'controller': 200,
+                                'points': [[0, 1]]}]}})
+    assert bad_cc[0] == 400
+
+def test_proposal_track_edit_noop_is_rejected(origin):
+    doc = get(origin, '/api/piece/song')
+    track = doc['tracks'][0]
+    status, result = request(origin, '/api/proposals', {
+        'piece': 'song', 'base': doc['proposal_rev'], 'summary': 'same',
+        'patch': {'track_edits': [{'index': track['index'],
+                                   'program': track['program']}]}})
+    assert status == 400 and 'no audible, track, CC or meta changes' in result['detail']
+
+
+def test_proposal_track_edit_ranges_are_checked(origin):
+    doc = get(origin, '/api/piece/song')
+    status, result = request(origin, '/api/proposals', {
+        'piece': 'song', 'base': doc['proposal_rev'], 'summary': 'bad channel',
+        'patch': {'track_edits': [{'index': 0, 'channel': 99}]}})
+    assert status == 400 and 'channel must be an integer in 0..15' in result['detail']
 
 def test_normal_patch_publication_failure_rolls_back_file_and_history(origin, music, monkeypatch):
     body = proposal_body(origin)
@@ -400,3 +658,57 @@ def test_delete_and_add_same_tick_is_safe(origin):
                                                     'pitch': 62, 'velocity': 80}]}
     status, result = request(origin, '/api/proposals', body)
     assert status == 201, result
+@pytest.fixture
+def overlap_origin(tmp_path):
+    mid = mido.MidiFile(ticks_per_beat=480)
+    track = mid.add_track('Pair')
+    track.append(mido.Message('note_on', note=60, velocity=80, time=0))
+    track.append(mido.Message('note_on', note=60, velocity=70, time=0))
+    track.append(mido.Message('note_off', note=60, time=240))
+    track.append(mido.Message('note_off', note=60, time=240))
+    mid.save(tmp_path / 'pair.mid')
+    paths = Paths(tmp_path, tmp_path / DATA_DIR_NAME, None, None)
+    with running_studio(paths) as url:
+        yield url
+
+
+def test_moving_an_existing_overlap_pair_is_allowed(overlap_origin):
+    # rev-cowrite O-1: the old guard keyed overlap by absolute onset tick, so
+    # moving a pair that was already overlapping looked like a new overlap.
+    doc = get(overlap_origin, '/api/piece/pair')
+    notes = doc['tracks'][0]['notes']
+    assert len(notes) == 2
+    patch = {'updates': [{'id': n[4], 'start_tick': n[5] + 480,
+                          'duration_ticks': n[6]} for n in notes]}
+    status, result = request(overlap_origin, '/api/proposals', {
+        'piece': 'pair', 'base': doc['proposal_rev'],
+        'summary': 'move the whole overlap pair', 'patch': patch})
+    assert status == 201, result
+
+
+@pytest.fixture
+def two_track_origin(tmp_path):
+    mid = mido.MidiFile(ticks_per_beat=480)
+    lead = mid.add_track('Lead')
+    lead.append(mido.Message('note_on', note=60, velocity=80, time=0))
+    lead.append(mido.Message('note_off', note=60, time=480))
+    mid.add_track('Pad')
+    mid.save(tmp_path / 'two.mid')
+    paths = Paths(tmp_path, tmp_path / DATA_DIR_NAME, None, None)
+    with running_studio(paths) as url:
+        yield url
+
+
+def test_cross_track_new_overlap_is_rejected(two_track_origin):
+    # rev-cowrite O-2: same channel/pitch on another track still sounds
+    # together, so the peak must be compared across the whole file.
+    doc = get(two_track_origin, '/api/piece/two')
+    status, result = request(two_track_origin, '/api/proposals', {
+        'piece': 'two', 'base': doc['proposal_rev'],
+        'summary': 'add an overlapping note on another track',
+        'patch': {'adds': [{'track': 1, 'start_tick': 120,
+                            'duration_ticks': 240, 'pitch': 60,
+                            'velocity': 70}]}})
+    assert status == 400 and 'overlapping notes' in result['detail']
+    assert get(two_track_origin, '/api/proposals')['proposals'] == []
+

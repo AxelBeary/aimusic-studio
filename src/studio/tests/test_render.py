@@ -5,10 +5,9 @@ from array import array
 from pathlib import Path
 
 import mido
-import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-from studio.render import apply_mix, mix_wavs  # noqa: E402
+from studio.render import apply_mix, mix_wavs, render  # noqa: E402
 
 
 def build(tmp_path, tracks):
@@ -94,3 +93,33 @@ def test_mix_wavs_format_mismatch_is_reported(tmp_path):
     b = _wav(tmp_path / 'b.wav', [1, 2], sr=44100)
     ok, msg = mix_wavs([a, b], tmp_path / 'mix.wav')
     assert not ok and 'mismatch' in msg
+
+
+def test_render_passes_argv_without_shell(tmp_path, monkeypatch):
+    midi = tmp_path / 'a.mid'
+    midi.write_bytes(b'MThd')
+    sf = tmp_path / 'a.sf2'
+    sf.write_bytes(b'x')
+    fs = tmp_path / 'fluidsynth'
+    fs.write_bytes(b'x')
+    out = tmp_path / 'out.wav'
+    captured = {}
+
+    class Proc:
+        returncode = 0
+        stderr = ''
+        stdout = ''
+
+    def fake_run(cmd, **kw):
+        captured['cmd'] = cmd
+        captured['kw'] = kw
+        out.write_bytes(b'RIFF')
+        return Proc()
+
+    monkeypatch.setattr('studio.render.subprocess.run', fake_run)
+    ok, _dt, _msg = render(midi, out, sf, fs)
+    assert ok is True
+    assert isinstance(captured['cmd'], list)
+    assert captured['cmd'][0] == str(fs)
+    assert captured['kw'].get('shell') is False
+

@@ -86,7 +86,7 @@ def discover(root: Path, *, recursive: bool = True) -> list[Piece]:
     for m in midis:
         by_dir.setdefault(m.parent, []).append(m)
     keep: list[Path] = []
-    for d, group in by_dir.items():
+    for group in by_dir.values():
         full = [x for x in group if x.stem.startswith('_full')]
         keep.extend(full if full else group)
     midis = sorted(keep)

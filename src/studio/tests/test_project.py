@@ -1,9 +1,9 @@
 """Tests for project sidecar state (version history, mix settings, lineage)."""
 import json
 import sys
+from pathlib import Path
 
 import pytest
-from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from studio import project  # noqa: E402
@@ -59,6 +59,40 @@ def test_source_named_lineage_does_not_collide_with_link_map(tmp_path, name):
     assert project.source_of(tmp_path, 'edits/song-v1') == 'song'
     assert (folder / '.lineage' / 'links.json').is_file()
     assert (folder / f'{name}.json').is_file()
+
+
+
+def test_rekey_bindings_applies_deleted_then_map(tmp_path):
+    bindings = {'a': {'gain': 1}, 'b': {'gain': 2}, 'c': {'gain': 3}}
+    moved, orphans = project.rekey_bindings(
+        bindings, {'a': 'b', 'b': 'c'}, ['b'])
+    # b was deleted first, then a moved into its id; c has no mapping
+    assert moved == {'b': {'gain': 1}}
+    assert orphans == {'c': {'gain': 3}}
+
+
+def test_record_save_writes_bindings_with_the_version(tmp_path):
+    project.record_save(tmp_path, 'song', '/x/song.mid', 'edits/song-a', {},
+                        bindings={'n1': {'gain': 2}},
+                        orphans={'n2': {'gain': 1}})
+    doc = project.load(tmp_path, 'edits/song-a')
+    assert doc['sample_bindings'] == {'n1': {'gain': 2}}
+    assert doc['orphan_bindings'] == {'n2': {'gain': 1}}
+    assert project.load_bindings(tmp_path, 'edits/song-a') == {'n1': {'gain': 2}}
+
+
+def test_record_save_removes_bindings_doc_when_publish_fails(tmp_path, monkeypatch):
+    target = project._path(tmp_path, 'edits/song-a')
+
+    def fail_link(*args, **kwargs):
+        raise OSError('simulated unavailable lineage index')
+
+    monkeypatch.setattr(project, 'link', fail_link)
+    with pytest.raises(OSError, match='simulated'):
+        project.record_save(tmp_path, 'song', '/x/song.mid', 'edits/song-a', {},
+                            bindings={'n1': {'gain': 2}})
+    assert not target.exists()
+    assert project.load(tmp_path, 'song')['versions'] == []
 
 
 def test_lineage_is_cycle_safe(tmp_path):

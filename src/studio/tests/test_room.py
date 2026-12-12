@@ -1,7 +1,48 @@
 """Tests for local Studio discovery used by MCP."""
 
+import os
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import pytest
+
 from studio import room
 from studio.config import Paths
+
+_HOLD_LOCK = '''
+import sys, time
+sys.path.insert(0, sys.argv[1])
+from pathlib import Path
+from studio import room
+from studio.config import Paths
+p = Paths(Path(sys.argv[2]), Path(sys.argv[3]), None, None)
+with room._startup_lock(p):
+    print('held', flush=True)
+    time.sleep(float(sys.argv[4]))
+'''
+
+
+@pytest.mark.skipif(os.name != 'nt', reason='msvcrt locks are Windows-only')
+def test_startup_lock_waits_instead_of_reading_a_locked_byte(tmp_path):
+    # rev-cowrite B-1: read(1) before msvcrt.locking raised PermissionError in
+    # 0.0s whenever another process held the byte, so LK_LOCK never waited.
+    paths = Paths(tmp_path, tmp_path / '.aimusic-studio', None, None).ensure()
+    script = tmp_path / 'hold_lock.py'
+    script.write_text(_HOLD_LOCK, encoding='utf-8')
+    src = Path(__file__).resolve().parents[2]
+    proc = subprocess.Popen([sys.executable, str(script), str(src),
+                             str(paths.root), str(paths.data), '1.5'],
+                            stdout=subprocess.PIPE, text=True)
+    try:
+        assert proc.stdout.readline().strip() == 'held'
+        started = time.monotonic()
+        with room._startup_lock(paths):
+            waited = time.monotonic() - started
+    finally:
+        proc.wait(timeout=10)
+    assert waited >= 0.5, f'lock did not wait ({waited:.2f}s)'
 
 
 def test_registered_custom_port_is_discovered(tmp_path, monkeypatch):
@@ -38,8 +79,9 @@ def test_startup_lock_has_persistent_per_library_file(tmp_path):
 
 def test_manual_server_registers_then_waits_for_health_before_unlock(monkeypatch):
     import argparse
-    from studio import cli
     from pathlib import Path
+
+    from studio import cli
     from studio.config import Paths
 
     paths = Paths(Path('unused').resolve(), Path('unused-data').resolve(), None, None)
@@ -108,6 +150,7 @@ def test_manual_server_registers_then_waits_for_health_before_unlock(monkeypatch
 def test_default_serve_reuses_registered_custom_host(monkeypatch, tmp_path, capsys):
     import argparse
     from contextlib import nullcontext
+
     from studio import cli
     paths = Paths(tmp_path, tmp_path, None, None)
     calls = []
@@ -169,7 +212,14 @@ def test_ensure_server_timeout_terminates_late_child(monkeypatch, tmp_path):
         def kill(self):
             raise AssertionError('termination should have completed')
     child = Child()
-    monkeypatch.setattr(room.subprocess, 'Popen', lambda *a, **k: child)
+    captured = {}
+
+    def fake_popen(cmd, **kw):
+        captured['cmd'] = cmd
+        captured['kw'] = kw
+        return child
+
+    monkeypatch.setattr(room.subprocess, 'Popen', fake_popen)
     monkeypatch.setattr(room.time, 'sleep', lambda _: None)
     monkeypatch.setattr(room, 'find_port', lambda *a, **k: None)
     try:
@@ -179,6 +229,8 @@ def test_ensure_server_timeout_terminates_late_child(monkeypatch, tmp_path):
     else:
         raise AssertionError('expected startup timeout')
     assert child.terminated and child.waited
+    assert isinstance(captured['cmd'], list)
+    assert captured['kw'].get('shell') is False
 
 
 def test_ensure_server_interrupt_reaps_child_before_unlock(monkeypatch, tmp_path):

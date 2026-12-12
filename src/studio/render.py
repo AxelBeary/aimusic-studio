@@ -36,11 +36,13 @@ def render(midi, wav, soundfont, fluidsynth=None, *,
         return False, 0.0, f'MIDI not found: {midi}'
 
     wav.parent.mkdir(parents=True, exist_ok=True)
+    # Fixed argv, no shell: paths stay data, never command text.
     cmd = [str(fs), '-ni', '-g', str(gain), '-F', str(wav),
            '-r', str(sr), str(soundfont), str(midi)]
     t0 = time.time()
     try:
-        p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout,
+                           shell=False, check=False)
     except subprocess.TimeoutExpired:
         return False, time.time() - t0, f'render timed out after {timeout}s'
     dt = time.time() - t0
@@ -170,7 +172,7 @@ def mix_wavs(paths, dst) -> tuple[bool, str]:
             acc[i] += v
     out = array.array('h', [0]) * length
     for i, v in enumerate(acc):
-        out[i] = 32767 if v > 32767 else (-32768 if v < -32768 else v)
+        out[i] = 32767 if v > 32767 else (max(v, -32768))
     channels, width, rate = fmt
     dst = Path(dst)
     dst.parent.mkdir(parents=True, exist_ok=True)

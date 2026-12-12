@@ -26,7 +26,8 @@ def _write_wav(path, channels, width, rate, payload):
 
 def _sine16(path, seconds=1.0, rate=RATE, freq=440.0, amp=0.5, channels=1):
     total = int(round(seconds * rate))
-    sample = lambda i: int(round(amp * 32767 * math.sin(2 * math.pi * freq * i / rate)))
+    def sample(i):
+        return int(round(amp * 32767 * math.sin(2 * math.pi * freq * i / rate)))
     if channels == 1:
         payload = b''.join(struct.pack('<h', sample(i)) for i in range(total))
     else:

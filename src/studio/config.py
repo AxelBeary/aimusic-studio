@@ -45,7 +45,7 @@ class Paths:
     def imports(self) -> Path:
         return self.data / 'imports'
 
-    def ensure(self) -> 'Paths':
+    def ensure(self) -> Paths:
         for p in (self.data, self.cache, self.edits, self.previews,
                   self.outbox, self.imports):
             p.mkdir(parents=True, exist_ok=True)

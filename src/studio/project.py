@@ -58,13 +58,68 @@ def load(data_dir, source_id: str) -> dict:
     return doc
 
 
+def rekey_bindings(bindings, id_map, deleted_ids):
+    """Migrate note-keyed sample bindings through one patch.
+
+    Contract 20261207 §7: apply deleted_ids first, then id_map.  Bindings whose
+    note is gone disappear; bindings we cannot place are kept in *orphans* so
+    a caller can surface them instead of losing them silently.
+    """
+    mapped = {str(k): str(v) for k, v in (id_map or {}).items()}
+    deleted = {str(x) for x in (deleted_ids or [])}
+    moved, orphans = {}, {}
+    for old_id, spec in dict(bindings or {}).items():
+        old_id = str(old_id)
+        if old_id in deleted:
+            continue
+        if old_id in mapped:
+            moved[mapped[old_id]] = spec
+        else:
+            orphans[old_id] = spec
+    return moved, orphans
+
+
+def load_bindings(data_dir, piece_id: str) -> dict:
+    doc = load(data_dir, piece_id)
+    bindings = doc.get('sample_bindings')
+    return dict(bindings) if isinstance(bindings, dict) else {}
+
+
+def save_bindings(data_dir, piece_id: str, bindings: dict) -> dict:
+    doc = load(data_dir, piece_id)
+    doc['sample_bindings'] = dict(bindings or {})
+    _write(_path(data_dir, piece_id), doc)
+    return doc
+
+
+
+
+def load_track_bindings(data_dir, piece_id: str) -> dict:
+    doc = load(data_dir, piece_id)
+    bindings = doc.get('track_samples')
+    return dict(bindings) if isinstance(bindings, dict) else {}
+
+
+def save_track_bindings(data_dir, piece_id: str, bindings: dict) -> dict:
+    doc = load(data_dir, piece_id)
+    doc['track_samples'] = dict(bindings or {})
+    _write(_path(data_dir, piece_id), doc)
+    return doc
 def record_save(data_dir, source_id: str, source_path: str, piece_id: str,
-                counts: dict) -> dict:
-    """Append one saved version and remember which root it came from."""
+                counts: dict, *, bindings: dict | None = None,
+                orphans: dict | None = None) -> dict:
+    """Append one saved version and remember which root it came from.
+
+    When *bindings* is given, the saved copy's project doc receives the
+    re-keyed sample bindings in the same operation.  That doc is restored (or
+    removed) if publishing then fails, so MIDI and sidecar cannot diverge.
+    """
     root = source_of(data_dir, source_id)
     doc = load(data_dir, root)
     doc['source'] = root
     doc['source_path'] = str(source_path)
+    target_path = _path(data_dir, piece_id)
+    previous_target = target_path.read_bytes() if target_path.exists() else None
     if not any(v.get('piece_id') == piece_id for v in doc['versions']):
         doc['versions'].append({
             'at': round(time.time(), 3),
@@ -72,16 +127,32 @@ def record_save(data_dir, source_id: str, source_path: str, piece_id: str,
             'counts': counts,
         })
         doc['versions'] = doc['versions'][-VERSION_CAP:]
+    if bindings is not None:
+        if piece_id == root:
+            doc['sample_bindings'] = dict(bindings)
+            if orphans:
+                doc['orphan_bindings'] = dict(orphans)
+        else:
+            piece_doc = load(data_dir, piece_id)
+            piece_doc['sample_bindings'] = dict(bindings)
+            if orphans:
+                piece_doc['orphan_bindings'] = dict(orphans)
+            _write(target_path, piece_doc)
     # Publish lineage first: a lineage write failure must not trim existing
     # history. This also migrates legacy maps before overwriting a colliding
     # legacy filename (lineage.mid or lineage-map.mid).
     previous_links = _lineage(data_dir)
-    link(data_dir, piece_id, root)
     try:
+        link(data_dir, piece_id, root)
         _write(_path(data_dir, root), doc)
     except OSError:
         if piece_id != root:
             _write(_lineage_path(data_dir), previous_links)
+        if bindings is not None and piece_id != root:
+            if previous_target is None:
+                target_path.unlink(missing_ok=True)
+            else:
+                target_path.write_bytes(previous_target)
         raise
     return doc
 

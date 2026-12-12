@@ -6,8 +6,11 @@ import mido
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-from studio import engine, mcp_server  # noqa: E402
-from studio import __version__  # noqa: E402
+from studio import (  # noqa: E402
+    __version__,  # noqa: E402
+    engine,
+    mcp_server,
+)
 from studio.config import resolve  # noqa: E402
 
 
@@ -197,3 +200,33 @@ def test_stems_without_synth_reports_cleanly(eng):
     res = eng.stems('song')
     assert res['ok'] is False
     assert 'FluidSynth' in res['detail'] or 'SoundFont' in res['detail']
+
+
+def test_offset_records_time_after_successful_estimate(eng, monkeypatch):
+    """Regression: the success path called time.time() without importing time.
+
+    Before the fix this raised NameError the first time a fresh estimate
+    succeeded; the cached path returned before that line, which is why the
+    suite never caught it.
+    """
+    from studio import align
+
+    piece = eng.find('song')
+    piece.audio = piece.midi.with_suffix('.wav')   # pretend audio is paired
+    piece.audio.write_bytes(b'')                  # content is never read
+
+    monkeypatch.setattr(align, 'estimate_offset',
+                        lambda midi, audio: {'ok': True, 'offset': 0.25,
+                                             'confidence': 0.9,
+                                             'method': 'test'})
+    saved = {}
+    monkeypatch.setattr(align, 'save_offsets',
+                        lambda data, value: saved.update(value))
+
+    res = eng.offset(piece, force=True)
+
+    assert res['ok'] is True
+    assert res['offset'] == 0.25
+    assert res['cached'] is False
+    assert saved['song']['at'] > 0              # the line that used to crash
+    assert saved['song']['piece'] == 'song'

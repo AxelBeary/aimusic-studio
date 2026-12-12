@@ -217,6 +217,23 @@ def test_meta_key_signature(tmp_path):
     assert keys == ['D']
 
 
+
+def test_meta_edits_reject_malformed_values(tmp_path):
+    src = build_midi(tmp_path / 'in.mid', [(60, 0, 480, 80)])
+    out = tmp_path / 'o.mid'
+    bad = [
+        {'tempo': [123]},
+        {'tempo': [{'tick': 0}]},
+        {'tempo': [{'tick': 0, 'bpm': 0}]},
+        {'time_signatures': [{'numerator': 3, 'denominator': 0}]},
+        {'markers': [None]},
+        {'key_signatures': [{'fifths': 9}]},
+    ]
+    for meta in bad:
+        with pytest.raises(ValueError):
+            save_patch(src, {'meta_edits': meta}, out)
+    assert not out.exists()
+
 def test_cc_edit_out_of_range_track_is_rejected(tmp_path):
     src = build_midi(tmp_path / 'in.mid', [(60, 0, 480, 80)])
     out = tmp_path / 'o.mid'

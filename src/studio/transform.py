@@ -12,24 +12,24 @@ import math
 import random
 
 __all__ = [
-    "transpose",
+    "OPS",
+    "apply_op",
+    "clamp_notes",
+    "duplicate",
+    "filter_notes",
+    "humanize",
     "move",
+    "note_stats",
     "quantize",
     "quantize_velocity",
-    "humanize",
-    "scale_velocity",
-    "set_velocity",
-    "velocity_ramp",
-    "set_length",
-    "scale_times",
     "reverse",
-    "duplicate",
-    "clamp_notes",
-    "filter_notes",
+    "scale_times",
+    "scale_velocity",
+    "set_length",
+    "set_velocity",
     "sort_notes",
-    "note_stats",
-    "apply_op",
-    "OPS",
+    "transpose",
+    "velocity_ramp",
 ]
 
 PITCH_MIN = 0
@@ -49,7 +49,7 @@ def _clamp(value: int, lo: int, hi: int) -> int:
 
 def _round_half_up(value: float) -> int:
     """Round to the nearest integer with halves going up (not banker's rounding)."""
-    return int(math.floor(value + 0.5))
+    return math.floor(value + 0.5)
 
 
 def _copy_note(note: dict) -> dict:
@@ -202,7 +202,7 @@ def scale_velocity(notes: list[dict], factor: float = 1.0, offset: float = 0) ->
     shift = float(offset)
     out = _copy_notes(notes)
     for note in out:
-        value = int(round(note["velocity"] * scale + shift))
+        value = round(note["velocity"] * scale + shift)
         note["velocity"] = _clamp(value, VELOCITY_MIN, VELOCITY_MAX)
     return out
 
@@ -240,7 +240,7 @@ def velocity_ramp(
     for rank, index in enumerate(order):
         ratio = 0.0 if total == 1 else rank / (total - 1)
         values[index] = _clamp(
-            int(round(first + (last - first) * ratio)), VELOCITY_MIN, VELOCITY_MAX
+            round(first + (last - first) * ratio), VELOCITY_MIN, VELOCITY_MAX
         )
     out = _copy_notes(notes)
     for index, note in enumerate(out):
@@ -500,7 +500,7 @@ def swing(notes: list[dict], grid_ticks: int, strength: float = 0.5,
         if tracks is None or m.get("track") in tracks:
             pos = int(m["start_tick"]) % (2 * g)
             if pos == g:
-                m["start_tick"] = max(0, int(m["start_tick"]) + int(round(amount)))
+                m["start_tick"] = max(0, int(m["start_tick"]) + round(amount))
         out.append(m)
     return out
 
