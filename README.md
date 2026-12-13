@@ -139,9 +139,16 @@ history and can be reopened. If the source changed since the suggestion, accepta
 is refused as stale. The open editor is not switched automatically, so unsaved edits
 remain in place; open the new version from the piece list when you are ready.
 
-The comparison is a short (up to eight-second) note preview, not a sample-accurate
-render of your instrument or effects. Proposals are held for the lifetime of the
-local server process; restarting Studio clears unreviewed proposals. The loopback
+With FluidSynth and a SoundFont configured, open **待审核 → 试听 / 查看**.
+Set a start time and a length of 2–30 seconds. A and B share a playback position.
+Stopping and starting again checks the source and renders a fresh pair. This
+comparison uses the MIDI instruments and controllers. It omits custom samples,
+paired audio and the Studio mix. Without a SoundFont, use the simple melody
+preview for orientation. It cannot demonstrate a change of instrument or CC7.
+
+Reopening the same library restores pending proposals, markers and recent
+decisions from the local Studio data directory. Run one writer per library.
+Chat messages and unsaved editor changes are temporary. The loopback
 HTTP review endpoint is a collaboration UX, **not an OS security boundary**: a
 process already running as your local user can access or forge local requests.
 For co-writing, start MCP with `--review-only`. This limits that connection to
@@ -423,7 +430,7 @@ node --check src/studio/web/app.js  # JS syntax in the product repository
 - the server binds `127.0.0.1` by default; `serve --host <address>` is an explicit opt-in to another interface and has no authentication, so use it only on a trusted network
 - room registration is atomic and generation-scoped; restarting clears its message queue and listen cursor
 - the mailbox lives in memory; restarting clears it
-- co-writing proposal details and candidates currently live in memory too; restart clears pending proposals
+- pending proposals and markers are saved separately from the mailbox and survive restart
 - the same-origin proposal decision check is a cooperative local workflow, not authentication against same-account code; see [CO-WRITING](docs/CO-WRITING.md)
 - no telemetry, no network calls except what you configure
 

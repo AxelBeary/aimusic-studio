@@ -121,7 +121,16 @@ def client_error(result, statuses):
         assert body.get('ok') is not True
 
 
-def test_proposal_preview_and_rejection_write_no_files(origin, music):
+def assert_only_review_changed(music, baseline):
+    current = files_under(music.root)
+    snapshots = list((music.data / 'reviews').glob('*/proposals.json'))
+    assert len(snapshots) == 1
+    key = snapshots[0].relative_to(music.root)
+    assert current.pop(key) != baseline.get(key)
+    assert current == {k: v for k, v in baseline.items() if k != key}
+
+
+def test_proposal_and_rejection_write_only_review_state(origin, music):
     payload = proposal_body(origin)
     history = get(origin, '/api/history?id=song')
     baseline = files_under(music.root)
@@ -143,21 +152,21 @@ def test_proposal_preview_and_rejection_write_no_files(origin, music):
     detail = proposal_detail(origin, proposal_id)
     assert detail['id'] == proposal_id and detail['status'] == 'pending'
     assert detail['preview'] == proposal['preview']
-    assert files_under(music.root) == baseline
+    assert_only_review_changed(music, baseline)
 
     for _ in range(2):
         status, body = decide(origin, proposal_id, 'reject')
         assert status == 200 and body['ok'] is True, body
         rejected = body['proposal']
         assert rejected['id'] == proposal_id and rejected['status'] == 'rejected'
-        assert files_under(music.root) == baseline
+        assert_only_review_changed(music, baseline)
     client_error(decide(origin, proposal_id, 'accept'), {409})
     assert proposal_detail(origin, proposal_id)['status'] == 'rejected'
     assert get(origin, '/api/history?id=song') == history
-    assert files_under(music.root) == baseline
+    assert_only_review_changed(music, baseline)
 
 
-def test_accept_saves_one_reopenable_version_and_queue_is_session_local(music):
+def test_accept_saves_one_reopenable_version_and_remembers_decision(music):
     source = music.root / 'song.mid'
     source_before = source.read_bytes()
     with running_studio(music) as origin:
@@ -191,7 +200,8 @@ def test_accept_saves_one_reopenable_version_and_queue_is_session_local(music):
 
     with running_studio(music) as reopened_origin:
         queue = get(reopened_origin, '/api/proposals')
-        assert queue['ok'] is True and queue['proposals'] == []
+        assert queue['ok'] is True
+        assert [(p['id'], p['status']) for p in queue['proposals']] == [(proposal_id, 'accepted')]
         history_by_version = get(reopened_origin, '/api/history?' + urlencode({'id': saved_id}))
         assert history_by_version == history
         saved = get(reopened_origin, '/api/piece/' + quote(saved_id, safe=''))
@@ -252,7 +262,7 @@ def test_decision_requires_same_origin_json(origin, music, headers):
     status, body = decide(origin, proposal_id, 'reject')
     assert status == 200 and body['ok'] is True, body
     assert body['proposal']['status'] == 'rejected'
-    assert files_under(music.root) == baseline
+    assert_only_review_changed(music, baseline)
 
 
 def test_decision_accepts_same_origin_on_registered_non_loopback_host(origin):

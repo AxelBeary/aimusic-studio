@@ -8,6 +8,22 @@
 .proposal-card small,.proposal-muted{color:var(--sub);font-size:var(--fs-micro)}
 .proposal-actions{display:flex;gap:8px;margin-top:4px}
 .proposal-actions button{flex:1}
+.proposal-head,.proposal-card small,.proposal-note{overflow-wrap:anywhere}
+.proposal-head small{flex-shrink:0}
+.proposal-list h3{margin:8px 0 0;font-size:var(--fs-caption);color:var(--sub)}
+.proposal-head .proposal-accepted{color:var(--accent)}
+.proposal-head .proposal-rejected{color:var(--warn)}
+.proposal-listen{margin-top:8px;background:#101620;border-color:#34514f;grid-template-columns:minmax(0,1fr)}
+.proposal-listen .proposal-head{flex-wrap:wrap}
+.proposal-listen .proposal-head b,.listen-font{color:var(--accent)}
+.listen-row{display:flex;align-items:center;gap:8px;flex-wrap:wrap;font-size:var(--fs-caption)}
+.listen-row input[type=number]{width:86px;padding:4px 6px;background:var(--panel2);color:var(--ink);
+  border:1px solid #3e5068;border-radius:var(--r-sm);font:inherit;font-variant-numeric:tabular-nums}
+.listen-row [aria-pressed]{min-width:88px;border-color:#34514f}
+.listen-row [aria-pressed=true]{background:var(--accent);border-color:var(--accent);color:#06231f;font-weight:600}
+#listenStatus{font-size:var(--fs-caption);overflow-wrap:anywhere}
+.listen-error{color:#ffa884}
+#proposalDetail button:disabled{opacity:.55;cursor:default}
 .proposal-diff{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:8px}
 .proposal-diff section{min-width:0;padding:8px;border:1px solid var(--line);border-radius:var(--r-sm);background:#101620}
 .proposal-diff h3{margin:0 0 4px;font-size:var(--fs-caption);color:var(--accent)}
@@ -182,6 +198,9 @@ kbd{background:var(--panel2);border:1px solid var(--line);border-radius:3px;
 .helptip{color:var(--sub);font-size:var(--fs-caption);margin:14px 0 0;
   border-top:1px solid var(--line);padding-top:10px}
 #dlgBody{max-height:62vh;overflow:auto}
+#proposalDetail .proposal-tracks h3{margin:9px 0 4px;font-size:var(--fs-body)}
+#proposalDetail .proposal-tracks{margin-bottom:8px}
+#proposalDetail .proposal-warning{margin:8px 0}
 .dlgtbl{width:100%;border-collapse:collapse;font-size:var(--fs-caption)}
 .dlgtbl th{color:var(--sub);font-weight:500;text-align:left;padding:3px 6px;
   border-bottom:1px solid var(--line);position:sticky;top:0;background:var(--panel)}

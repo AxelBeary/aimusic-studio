@@ -2,16 +2,18 @@
 
 Design:
   * zero web framework, stdlib only
-  * the ONLY writes go under `<data>/edits` and `<data>/imports` (save-as);
+  * review state and saved copies live under the configured data directory;
     the source MIDI is never opened for writing
   * the mailbox lives in memory (restart clears it) — simple on purpose
   * every response that could be slow is its own endpoint, so the UI never blocks
 """
 from __future__ import annotations
 
+import base64
 import hashlib
 import io
 import json
+import math
 import mimetypes
 import re
 import threading
@@ -34,15 +36,23 @@ from . import (
     notation,
     ops,
     project,
+    review_audio,
     samples,
     theory,
 )
 from . import peaks as peaksmod
-from .collaboration import MAX_FINISHED, MAX_MIDI_BYTES, MAX_PENDING, Proposal, stage
+from .collaboration import (
+    MAX_FINISHED,
+    MAX_MIDI_BYTES,
+    MAX_PENDING,
+    Proposal,
+    stage,
+)
 from .config import Paths
 from .edit import prepare_patch, write_new_midi
 from .render import apply_mix, filter_tracks, render_stems, trim_wav
 from .render import render as render_preview
+from .review_store import ReviewStore
 
 WEB = Path(__file__).resolve().parent / 'web'
 CACHE_SCHEMA = 5          # bump when midi.py's output shape changes
@@ -149,11 +159,16 @@ class App:
         # Serialize save-as → lineage/history publication.
         # ThreadingHTTPServer could otherwise race sidecar read/modify/write.
         self._save_lock = threading.Lock()
-        self.proposals: dict[str, Proposal] = {}
+        # AIMUSIC_DATA may be shared between different music roots.
+        root_key = hashlib.sha256(str(paths.root.resolve()).encode()).hexdigest()[:24]
+        review_dir = paths.data / 'reviews' / root_key
+        self.reviews = ReviewStore(review_dir)
+        self.proposals = self.reviews.load_proposals()
+        self._review_render = threading.Lock()
         self._source_hashes: dict[str, str] = {}
         self._cache_revs: dict[str, str] = {}
         self._offsets = align.load_offsets(self.paths.data)
-        self.annotations = annotations.AnnotationStore()
+        self.annotations = annotations.AnnotationStore(data_dir=review_dir)
         self.rev = 0                    # bumped on every write / registration
         self.scan_session()
 
@@ -495,10 +510,62 @@ class App:
             uid = uuid4().hex
             info = {'id': uid, 'piece': pid, 'title': p.title, 'base': base,
                     'summary': summary.strip(), 'status': 'pending',
-                    'counts': counts, 'preview': preview}
-            self.proposals[uid] = Proposal(info, hashlib.sha256(source).hexdigest(),
-                                           raw, id_changes)
+                    'counts': counts, 'preview': preview,
+                    'listen_start': review_audio.suggest_start(source, raw)}
+            self._save_proposal(uid, Proposal(info, base, raw, id_changes))
             return info.copy()
+
+    def _save_proposal(self, uid, proposal):
+        # Called under _save_lock. Publish to readers only after the durable write.
+        updated = {**self.proposals, uid: proposal}
+        finished = [k for k, v in updated.items()
+                    if k != uid and v.info['status'] != 'pending']
+        limit = MAX_FINISHED - int(proposal.info['status'] != 'pending')
+        for key in finished[:max(0, len(finished) - limit)]:
+            del updated[key]
+        self.reviews.save_proposals(updated)
+        self.proposals = updated
+
+    def _review_inputs(self, uid):
+        with self._save_lock:
+            proposal = self.proposals[uid]
+            if proposal.info['status'] != 'pending':
+                raise ConflictError('this proposal has already been decided')
+            piece = self.by_id[proposal.info['piece']]
+            return self._proposal_source(piece.midi, proposal.source_hash), proposal.raw
+
+    def sketch(self, uid, side):
+        """Recheck the source on every sketch request, even without a renderer."""
+        source, _ = self._review_inputs(uid)
+        with self._save_lock:
+            info = self.proposals[uid].info
+            if info['status'] != 'pending':
+                raise ConflictError('this proposal has already been decided')
+        if side in ('before', 'after'):
+            return info['preview'][side]
+        if side != 'melody':
+            raise ValueError('unknown sketch type')
+        return review_audio.melody_excerpt(source, info.get('listen_start', 0))
+
+    def compare_audio(self, uid, start, seconds):
+        for value in (start, seconds):
+            if type(value) not in (int, float) or not math.isfinite(value):
+                raise ValueError('time values must be finite numbers')
+        if start < 0 or not 2 <= seconds <= 30:
+            raise ValueError('start must be nonnegative and length must be 2–30 seconds')
+        if not self._review_render.acquire(blocking=False):
+            raise ConflictError('正在准备另一段试听，请稍后重试')
+        try:
+            source, candidate = self._review_inputs(uid)
+            a, b = review_audio.render_pair(source, candidate, self.paths.fluidsynth,
+                                            self.paths.soundfont, start=start, seconds=seconds)
+            # Rendering can take seconds. A decision or external edit invalidates the pair.
+            self._review_inputs(uid)
+            return {'before': base64.b64encode(a).decode('ascii'),
+                    'after': base64.b64encode(b).decode('ascii'),
+                    'soundfont': self.paths.soundfont.name}
+        finally:
+            self._review_render.release()
 
     def proposal_list(self, uid=None):
         with self._save_lock:
@@ -513,13 +580,16 @@ class App:
         status = 'accepted' if decision == 'accept' else 'rejected'
         with self._save_lock:
             proposal = self.proposals[uid]
-            info = proposal.info
+            info = proposal.info.copy()
             if info['status'] == status:
                 return info.copy()
             if info['status'] != 'pending':
                 raise ConflictError('this proposal has already been decided')
-            p = self.by_id[info['piece']]
-            target = self.paths.edits / f'{_safe(p.title)[:40]}--ai-{uid}.mid'
+            p = self.by_id.get(info['piece'])
+            if p is None and decision == 'accept':
+                raise ConflictError('source MIDI is no longer available')
+            # Use the proposed title even if the library has been reindexed.
+            target = self.paths.edits / f"{_safe(info['title'])[:40]}--ai-{uid}.mid"
             piece_id = f'edits/{target.stem}'
             if decision == 'accept':
                 source = self._proposal_source(p.midi, info['base'])
@@ -554,16 +624,24 @@ class App:
                 if res.get('orphan_bindings'):
                     info['orphan_bindings'] = res['orphan_bindings']
             elif target.exists():
+                if p is None:
+                    raise ConflictError('restore the source before resolving a partial save')
                 if target.read_bytes() != proposal.raw:
                     raise ConflictError('cannot reject: unexpected data exists at this proposal path')
                 root = project.source_of(self.paths.data, p.id)
                 project.rollback_save(self.paths.data, root, piece_id)
                 target.unlink()
             info['status'] = status
-            proposal.raw = b''
-            finished = [k for k, v in self.proposals.items() if v.info['status'] != 'pending']
-            if len(finished) > MAX_FINISHED:
-                del self.proposals[next(k for k in finished if k != uid)]
+            try:
+                self._save_proposal(uid, Proposal(info, proposal.source_hash, b'', proposal.id_changes))
+            except (OSError, ValueError):
+                if decision == 'accept':
+                    project.rollback_save(self.paths.data, root, piece_id)
+                    target.unlink(missing_ok=True)
+                    self.by_id.pop(piece_id, None)
+                    self.pieces[:] = [item for item in self.pieces if item.id != piece_id]
+                    self.cache.pop(piece_id, None)
+                raise
             return info.copy()
 
 
@@ -638,6 +716,8 @@ def make_handler(app: App):
                     or ann.get('end_tick') is not None or ann.get('track') is not None)
 
         def _annotation_context(self, pid, ann):
+            if not self._wants_annotation_context(ann):
+                return None
             return annotations.build_context(
                 app.load(pid), ann.get('note_ids') or [],
                 ann.get('start_tick'), ann.get('end_tick'), ann.get('track'))
@@ -659,22 +739,15 @@ def make_handler(app: App):
                     current = app.annotations.get(aid)
                     if current['piece_id'] != pid:
                         return self._json({'error': 'unknown annotation', 'id': aid}, 404)
+                    if set(fields) & {'note_ids', 'start_tick', 'end_tick', 'track', 'time_space'}:
+                        fields['context_factory'] = lambda ann: self._annotation_context(pid, ann)
                     ann = app.annotations.update(aid, **fields)
-                    # The context snapshot follows the selection, but it is not
-                    # an instruction: refreshing it never bumps the version.
-                    if set(fields) & {'note_ids', 'start_tick', 'end_tick',
-                                      'track', 'time_space'}:
-                        context = (self._annotation_context(pid, ann)
-                                   if self._wants_annotation_context(ann) else None)
-                        ann = app.annotations.update(aid, context=context)
                     return self._json({'ok': True, 'annotation': ann})
                 if 'comment' not in data:
                     return self._json({'error': 'missing comment'}, 400)
                 ann = app.annotations.create(
-                    pid, actor=str(data.get('actor') or 'human'), **fields)
-                if self._wants_annotation_context(ann):
-                    ann = app.annotations.update(
-                        ann['id'], context=self._annotation_context(pid, ann))
+                    pid, actor=str(data.get('actor') or 'human'),
+                    context_factory=lambda ann: self._annotation_context(pid, ann), **fields)
                 return self._json({'ok': True, 'annotation': ann}, 201)
             except KeyError:
                 return self._json({'error': 'unknown annotation', 'id': aid}, 404)
@@ -1065,10 +1138,10 @@ def make_handler(app: App):
             except Exception:
                 return self._json({'error': 'bad json'}, 400)
 
-            if u.path in ('/api/proposals', '/api/proposals/decision'):
+            if u.path in ('/api/proposals', '/api/proposals/decision', '/api/proposals/audio'):
                 if not isinstance(data, dict):
                     return self._json({'error': 'request must be an object'}, 400)
-                if u.path.endswith('/decision') and (
+                if u.path.endswith(('/decision', '/audio')) and (
                     self.headers.get('Origin') != f"http://{self.headers.get('Host', '')}"
                     or self.headers.get_content_type() != 'application/json'
                 ):
@@ -1078,6 +1151,20 @@ def make_handler(app: App):
                         result = app.propose(str(data.get('piece') or ''), data.get('base'),
                                              data.get('summary'), data.get('patch'))
                         return self._json({'ok': True, 'proposal': result}, 201)
+                    if u.path.endswith('/audio'):
+                        if 'sketch' in data:
+                            notes = app.sketch(str(data.get('id') or ''), data['sketch'])
+                            return self._json({'ok': True, 'notes': notes})
+                        if not self._need_preview():
+                            return
+                        try:
+                            pair = app.compare_audio(str(data.get('id') or ''),
+                                                     data.get('start'), data.get('seconds'))
+                        except ConflictError:
+                            raise
+                        except (OSError, RuntimeError) as exc:
+                            return self._json({'error': 'preview unavailable', 'detail': str(exc)}, 503)
+                        return self._json({'ok': True, **pair})
                     result = app.decide(str(data.get('id') or ''), data.get('decision'))
                     return self._json({'ok': True, 'proposal': result})
                 except KeyError:
@@ -1092,9 +1179,12 @@ def make_handler(app: App):
             if u.path in ('/api/annotations', '/api/annotations/decision'):
                 if not isinstance(data, dict):
                     return self._json({'error': 'request must be an object'}, 400)
-                if u.path == '/api/annotations':
-                    return self._annotation_save(data)
-                return self._annotation_decision(data)
+                try:
+                    if u.path == '/api/annotations':
+                        return self._annotation_save(data)
+                    return self._annotation_decision(data)
+                except OSError:
+                    return self._json({'error': '无法保存标记，请检查本地存储'}, 500)
 
             if u.path == '/api/sample-bindings':
                 if not isinstance(data, dict):

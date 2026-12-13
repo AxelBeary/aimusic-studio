@@ -1389,11 +1389,22 @@
     strong.textContent = markerTargetText(info) || '当前选区';
     el.appendChild(strong);
     var note = document.createElement('span');
-    note.textContent = '（按打开面板时的选区）';
+    note.textContent = info.playhead != null ? '（播放头 ' + fmtTime(info.playhead) + ' 附近）' : '（按打开面板时的选区）';
     el.appendChild(note);
   }
 
-  function toggleMarkerComposer(force) {
+  function markerAtPlayhead() {
+    var end = Math.max(0, state.doc.duration || 0);
+    var at = Math.min(end, Math.max(0, state.playT));
+    var first = Math.round(secToTick(Math.max(0, at - 2)));
+    return {
+      playhead: at, startTick: first,
+      endTick: Math.max(first + 1, Math.round(secToTick(Math.min(end, at + 2)))),
+      noteIds: [], track: null, trackCount: 0, noteCount: 0
+    };
+  }
+
+  function toggleMarkerComposer(force, atPlayhead) {
     var box = $('markerComposer');
     if (!box) return;
     var show = force === undefined ? box.hidden : !!force;
@@ -1402,11 +1413,14 @@
       state.markerDraft = null;
       return;
     }
-    var info = markerSelectionInfo();
-    if (!info || (!info.noteIds.length && !info.noteCount && info.startTick == null)) {
-      hint('先在卷帘上选音符或框选时间区间，再加标记', true);
+    if (!state.doc) { hint('请先打开一首曲子', true); return; }
+    if (!box.hidden && atPlayhead && $('markerText').value.trim()) {
+      hint('请先提交或取消正在写的标记，再标记播放头位置', true);
+      $('markerText').focus();
       return;
     }
+    var info = atPlayhead ? markerAtPlayhead() : markerSelectionInfo();
+    if (!info.noteCount && info.startTick == null) info = markerAtPlayhead();
     state.markerDraft = info;
     renderMarkerTarget(info);
     box.hidden = false;
@@ -1431,6 +1445,7 @@
     }
     if (info.track != null) body.track = info.track;
     var btn = $('btnMarkerSubmit');
+    if (btn.disabled) return;
     btn.disabled = true;
     fetch('/api/annotations', {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
@@ -1443,8 +1458,10 @@
         hint('提交失败：' + (res.body.detail || res.body.error || res.status), true);
         return;
       }
-      $('markerText').value = '';
-      toggleMarkerComposer(false);
+      if (state.markerDraft === info && $('markerText').value.trim() === comment) {
+        $('markerText').value = '';
+        toggleMarkerComposer(false);
+      }
       hint('标记已提交（v' + res.body.annotation.request_version + '）');
       refreshAnnotations();
     }).catch(function (e) {
@@ -2483,6 +2500,11 @@
 
   // ───────────── WebAudio 试音（本机合成，不加依赖） ─────────────
   var _actx = null, _lastAud = 0, _lastAudPitch = -1, _sampleCache = {};
+  var auditionSeq = 0, auditionSources = new Set();
+  function trackAudition(source) {
+    auditionSources.add(source);
+    source.onended = function () { auditionSources.delete(source); };
+  }
   var _trackBufs = {};
 
 
@@ -2523,7 +2545,9 @@
       var key = trackSampleKey(ts);
       var root = ts.root_pitch == null ? 60 : ts.root_pitch;
       var rate = Math.pow(2, ((pitch - root) + (ts.pitch_shift_semitones || 0)) / 12);
+      var seq = auditionSeq;
       var start = function (buf) {
+        if (seq !== auditionSeq) return;
         var t = _actx.currentTime;
         var src = _actx.createBufferSource(), g = _actx.createGain();
         src.buffer = buf;
@@ -2537,13 +2561,14 @@
         if (!src.loop) g.gain.exponentialRampToValueAtTime(0.0001, t + Math.max(0.05, dur));
         src.connect(g); g.connect(_actx.destination);
         src.start(t, Math.max(0, ts.offset_sec || 0));
+        trackAudition(src);
         if (!src.loop) src.stop(t + dur + 0.05);
       };
       if (_trackBufs[key]) { start(_trackBufs[key]); return; }
       fetch(ts.url).then(function (r) { return r.arrayBuffer(); })
         .then(function (ab) { return _actx.decodeAudioData(ab); })
         .then(function (buf) { _trackBufs[key] = buf; start(buf); })
-        .catch(function () { if (fallback) fallback(); });
+        .catch(function () { if (seq === auditionSeq && fallback) fallback(); });
     } catch (e) { if (fallback) fallback(); }
   }
   function playTriangle(pitch, vel) {
@@ -2559,7 +2584,7 @@
       g.gain.linearRampToValueAtTime(peak, t + 0.012);
       g.gain.exponentialRampToValueAtTime(0.0001, t + 0.42);
       o.connect(g); g.connect(_actx.destination);
-      o.start(t); o.stop(t + 0.45);
+      o.start(t); trackAudition(o); o.stop(t + 0.45);
     } catch (e) { /* 没有音频设备也照样编辑 */ }
   }
 
@@ -2567,7 +2592,9 @@
     try {
       _actx = _actx || new (window.AudioContext || window.webkitAudioContext)();
       if (_actx.state === 'suspended') _actx.resume();
+      var seq = auditionSeq;
       var start = function (buf) {
+        if (seq !== auditionSeq) return;
         var t = _actx.currentTime;
         var src = _actx.createBufferSource(), g = _actx.createGain();
         src.buffer = buf;
@@ -2582,6 +2609,7 @@
         if (!src.loop) g.gain.exponentialRampToValueAtTime(0.0001, t + Math.max(0.05, dur));
         src.connect(g); g.connect(_actx.destination);
         src.start(t, Math.max(0, binding.offset_sec || 0));
+        trackAudition(src);
         if (!src.loop) src.stop(t + dur + 0.05);
       };
       var key = [binding.url, binding.gain, binding.pitch_shift_semitones,
@@ -2590,12 +2618,12 @@
       fetch(binding.url).then(function (r) { return r.arrayBuffer(); })
         .then(function (ab) { return _actx.decodeAudioData(ab); })
         .then(function (buf) { _sampleCache[key] = buf; start(buf); })
-        .catch(function () { if (fallback) fallback(); });
+        .catch(function () { if (seq === auditionSeq && fallback) fallback(); });
     } catch (e) { if (fallback) fallback(); }
   }
 
   function audition(pitch, vel, noteId) {
-    if (!$('sndChk') || !$('sndChk').checked) return;
+    if (proposalAudio || !$('sndChk') || !$('sndChk').checked) return;
     var now = Date.now();
     if (now - _lastAud < 55 && pitch === _lastAudPitch) return;
     _lastAud = now; _lastAudPitch = pitch;
@@ -3080,7 +3108,7 @@
     g.gain.linearRampToValueAtTime(accent ? 0.16 : 0.09, at + 0.002);
     g.gain.exponentialRampToValueAtTime(0.0001, at + 0.055);
     o.connect(g); g.connect(_actx.destination);
-    o.start(at); o.stop(at + 0.07);
+    o.start(at); trackAudition(o); o.stop(at + 0.07);
   }
   function metroSchedule() {
     if (!state.metroOn || !state.doc) { state.metroIdx = 0; return; }
@@ -3217,6 +3245,7 @@
   var proposalDialogSeq = 0;
   function openDlg(title, html, actions) {
     proposalDialogSeq++;
+    stopProposalAudio();
     if (!state._dlgReturn) state._dlgReturn = document.activeElement;
     $('dlgTitle').textContent = title;
     $('dlgBody').innerHTML = html;
@@ -3238,6 +3267,11 @@
     proposalDialogSeq++;
     stopProposalAudio();
     $('dlg').hidden = true;
+    if ($('proposalDetail')) {
+      // 释放按钮闭包持有的解码音频。
+      $('dlgBody').textContent = '';
+      $('dlgActions').textContent = '';
+    }
     if (state._dlgReturn && state._dlgReturn.focus) {
       try { state._dlgReturn.focus(); } catch (e) {}
     }
@@ -3415,22 +3449,59 @@
 
   // ───────────── AI 提案：先试听改前/改后，由人决定是否另存 ─────────────
   var proposalAudio = null, proposalTimer = null, proposalPollTimer = null;
+  var stopComparison = null;
+  function silenceEditor() {
+    state.previewSeq++; // 合成请求和 loadedmetadata 都可能晚到
+    if (state.doc) stopAt(state.playT);
+    auditionSeq++;
+    auditionSources.forEach(function (source) { source.disconnect(); source.stop(); });
+    auditionSources.clear();
+  }
   function stopProposalAudio() {
+    if (stopComparison) {
+      stopComparison();
+      stopComparison = null;
+    }
     if (proposalTimer) clearTimeout(proposalTimer);
     proposalTimer = null;
     if (proposalAudio) {
-      try { proposalAudio.close(); } catch (e) {}
+      try { proposalAudio.close().catch(function () {}); } catch (e) {}
       proposalAudio = null;
     }
   }
-  function playProposalNotes(notes) {
+  async function playProposalNotes(id, side) {
     stopProposalAudio();
-    if (!notes || !notes.length) { hint('这一侧没有音符可试听', true); return; }
+    var request = new AbortController();
+    stopComparison = function () { request.abort(); };
+    stopComparison.sketch = true;
+    var status = $('listenStatus');
+    status.textContent = '正在核对原曲…';
+    try {
+      var response = await fetch('/api/proposals/audio', {
+        method: 'POST', headers: {'Content-Type':'application/json'}, signal:request.signal,
+        body: JSON.stringify({id:id, sketch:side})
+      });
+      var result = await response.json();
+      if (request.signal.aborted) return;
+      if (!response.ok || !result.ok) throw new Error(result.detail || result.error);
+      var notes = result.notes;
+      if (!notes.length) throw new Error('变化位置之后没有可试听的音符');
+    } catch (e) {
+      if (request.signal.aborted) return;
+      stopProposalAudio();
+      status.textContent = '简易试听失败：' + e.message;
+      status.classList.add('listen-error');
+      return;
+    }
+    stopComparison = null;
     var Ctx = window.AudioContext || window.webkitAudioContext;
     if (!Ctx) { hint('浏览器不支持 WebAudio 试听', true); return; }
     try { proposalAudio = new Ctx(); }
     catch (e) { hint('无法启动本地试听：' + e.message, true); return; }
-    if (proposalAudio.state === 'suspended') proposalAudio.resume();
+    silenceEditor();
+    if (proposalAudio.state === 'suspended') proposalAudio.resume().catch(function (e) {
+      if (proposalAudio === ctx) { stopProposalAudio(); hint('简易试听失败：' + e.message, true); }
+    });
     var ctx = proposalAudio, now = ctx.currentTime + 0.04, end = now;
     notes.slice(0, 256).forEach(function (n) {
       var o = ctx.createOscillator(), g = ctx.createGain();
@@ -3443,9 +3514,126 @@
       o.connect(g); g.connect(ctx.destination); o.start(at); o.stop(at + dur + 0.03);
       end = Math.max(end, at + dur + 0.08);
     });
-    hint('试听 ' + notes.length + ' 个音符（简易音色）');
-    proposalTimer = setTimeout(stopProposalAudio, Math.max(250, (end - now) * 1000 + 100));
+    status.textContent = '正在简易试听 · ' + Math.min(notes.length, 256) + ' 个音符';
+    status.classList.remove('listen-error');
+    proposalTimer = setTimeout(function () {
+      if (proposalAudio === ctx) { stopProposalAudio(); status.textContent = '简易试听完毕'; }
+    }, Math.max(250, (end - now) * 1000 + 100));
   }
+  // 播放中两路共用时钟，切换只改变增益。停止后重新校验源文件并获取音频。
+  function addProposalComparison(root, p) {
+    var panel = document.createElement('section');
+    panel.className = 'proposal-card proposal-listen';
+    panel.innerHTML =
+      '<div class="proposal-head"><b>真实音源对比</b><span class="listen-font"></span></div>' +
+      '<div class="listen-row">' +
+        '<label>起始秒 <input id="listenStart" type="number" min="0" step="any" required></label>' +
+        '<label>长度（秒） <input id="listenSeconds" type="number" min="2" max="30" step="any" value="8" required></label>' +
+        '<button id="listenReset">回到建议位置</button>' +
+      '</div>' +
+      '<div class="listen-row">' +
+        '<button id="listenBefore" aria-pressed="false">▶ A 改前</button>' +
+        '<button id="listenAfter" aria-pressed="false">▶ B 改后</button>' +
+        '<button id="listenStop">停止</button>' +
+        '<label class="chk"><input id="listenLoop" type="checkbox">循环</label>' +
+      '</div>' +
+      '<span id="listenStatus" role="status">点击 A 或 B 生成选段，播放中可原位切换。</span>' +
+      '<small>仅使用 MIDI 音源，不含额外混音和绑定采样。长度可选 2–30 秒。</small>';
+    root.appendChild(panel);
+    var start = $('listenStart'), seconds = $('listenSeconds'), loop = $('listenLoop');
+    var status = $('listenStatus'), font = panel.querySelector('.listen-font');
+    var buttons = [$('listenBefore'), $('listenAfter')];
+    var suggested = Number.isFinite(p.listen_start) ? p.listen_start : 0;
+    start.value = suggested;
+    var sources = [], gains = [], side = 0;
+
+    function message(text, error) {
+      status.textContent = text;
+      status.classList.toggle('listen-error', !!error);
+    }
+    function select(index) {
+      side = index;
+      buttons.forEach(function (btn, i) { btn.setAttribute('aria-pressed', String(i === side)); });
+      if (!sources.length) return;
+      var now = proposalAudio.currentTime;
+      gains.forEach(function (gain, i) {
+        gain.gain.setTargetAtTime(i === side ? 1 : 0, now, 0.003);
+      });
+      message('正在播放 ' + (side ? 'B 改后' : 'A 改前') + ' · ' + start.value + ' 秒起，共 ' + seconds.value + ' 秒');
+    }
+    function reset() {
+      stopProposalAudio();
+      font.textContent = '';
+      message('选段已更改，点击 A 或 B 重新生成。');
+    }
+    start.oninput = seconds.oninput = reset;
+    $('listenReset').onclick = function () { start.value = suggested; reset(); };
+    $('listenStop').onclick = function () { stopProposalAudio(); message('已停止'); };
+    loop.onchange = function () {
+      sources.forEach(function (source) { source.loop = loop.checked; });
+    };
+
+    async function listen(index) {
+      if (!start.checkValidity() || !seconds.checkValidity()) {
+        message('起始秒不能小于 0，长度请填 2–30 秒。', true); return;
+      }
+      if (stopComparison && !stopComparison.sketch) { select(index); return; }
+      stopProposalAudio();
+      font.textContent = '';
+      silenceEditor();
+      var request = new AbortController();
+      stopComparison = function () {
+        request.abort();
+        sources.forEach(function (source) { source.onended = null; source.disconnect(); });
+        sources = []; gains = [];
+        buttons.forEach(function (btn) { btn.setAttribute('aria-pressed', 'false'); });
+        message('已停止');
+      };
+      select(index);
+      try {
+        var Ctx = window.AudioContext || window.webkitAudioContext;
+        if (!Ctx) throw new Error('浏览器不支持 WebAudio');
+        var ctx = proposalAudio = new Ctx();
+        if (ctx.state === 'suspended') await ctx.resume();
+        if (request.signal.aborted) return;
+        message('正在生成改前和改后两段音频…');
+        var response = await fetch('/api/proposals/audio', {
+          method: 'POST', headers: {'Content-Type':'application/json'}, signal: request.signal,
+          body: JSON.stringify({id:p.id, start:start.valueAsNumber, seconds:seconds.valueAsNumber})
+        });
+        var result = await response.json();
+        if (request.signal.aborted) return;
+        if (!response.ok || !result.ok) throw new Error(result.detail || result.error || '音源不可用');
+        var pair = await Promise.all([result.before, result.after].map(function (data) {
+          var binary = atob(data), bytes = new Uint8Array(binary.length);
+          for (var i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+          return ctx.decodeAudioData(bytes.buffer);
+        }));
+        if (request.signal.aborted) return;
+        if (pair[0].length !== pair[1].length) throw new Error('返回的两段音频长度不一致');
+        font.textContent = result.soundfont;
+        pair.forEach(function (buffer, i) {
+          var src = ctx.createBufferSource(), gain = ctx.createGain();
+          src.buffer = buffer; src.loop = loop.checked;
+          gain.gain.value = i === side ? 1 : 0;
+          src.connect(gain); gain.connect(ctx.destination);
+          sources.push(src); gains.push(gain);
+        });
+        sources[0].onended = function () {
+          if (!request.signal.aborted) { stopProposalAudio(); message('选段播放完毕'); }
+        };
+        var when = ctx.currentTime + 0.03;
+        sources.forEach(function (src) { src.start(when); });
+        select(side);
+      } catch (e) {
+        if (request.signal.aborted) return;
+        stopProposalAudio();
+        message('真实音源试听失败：' + e.message, true);
+      }
+    }
+    buttons.forEach(function (btn, i) { btn.onclick = function () { listen(i); }; });
+  }
+
   function proposalNoteList(section, notes) {
     if (!notes.length) {
       var empty = document.createElement('small'); empty.className = 'proposal-muted';
@@ -3461,6 +3649,16 @@
       section.appendChild(more);
     }
   }
+  function proposalChanges(counts) {
+    var changes = [];
+    [['added', '新增音符'], ['updated', '调整音符'], ['deleted', '移除音符'],
+     ['track_edits', '轨道设置'], ['cc_tracks', '控制曲线涉及轨道'], ['meta_events', '乐曲设置']]
+      .forEach(function (item) {
+        if (counts[item[0]]) changes.push(item[1] + ' ' + counts[item[0]]);
+      });
+    return changes.join(' · ') || '请查看提案详情';
+  }
+
   function showProposal(id) {
     var requestId = ++proposalDialogSeq;
     fetch('/api/proposals?id=' + encodeURIComponent(id)).then(function (r) { return r.json(); })
@@ -3468,6 +3666,8 @@
         if (requestId !== proposalDialogSeq) return;
         if (!res.proposal) { hint(res.detail || res.error || '读取提案失败', true); return; }
         var p = res.proposal;
+        if (p.status !== 'pending') { showProposals(); return; }
+        if (state.rec) { hint('请先结束录音再试听提案', true); return; }
         openDlg('试听后决定', '<div id="proposalDetail"></div>', [
           {label:'拒绝', on:function () { decideProposal(p.id, 'reject'); }},
           {label:'接受并另存 MIDI', cls:'primary', on:function () { decideProposal(p.id, 'accept'); }}
@@ -3480,9 +3680,9 @@
         title.appendChild(strong); title.appendChild(status); head.appendChild(title);
         var summary = document.createElement('p'); summary.textContent = p.summary; head.appendChild(summary);
         var counts = document.createElement('small');
-        counts.textContent = '变更：新增 ' + p.counts.added + ' · 更新 ' + p.counts.updated +
-                             ' · 删除 ' + p.counts.deleted + ' · 轨道 ' + (p.counts.track_edits || 0);
+        counts.textContent = proposalChanges(p.counts);
         head.appendChild(counts); root.appendChild(head);
+        addProposalComparison(root, p);
         var tc = (p.preview && p.preview.track_changes) || [];
         if (tc.length) {
           var tbox = document.createElement('div'); tbox.className = 'proposal-tracks';
@@ -3490,7 +3690,8 @@
           tc.forEach(function (t) {
             var row = document.createElement('div'); row.className = 'proposal-note';
             var bits = Object.keys(t.changes).map(function (k) {
-              return k + ': ' + t.changes[k][0] + ' → ' + t.changes[k][1];
+              var label = {program:'乐器编号', volume:'音量', pan:'声像', channel:'通道', name:'名称'}[k] || k;
+              return label + ' ' + t.changes[k][0] + ' → ' + t.changes[k][1];
             });
             row.textContent = '轨 ' + t.index + ' · ' + bits.join(' · ');
             tbox.appendChild(row);
@@ -3500,7 +3701,7 @@
         var cc = (p.preview && p.preview.cc_changes) || [];
         if (cc.length) {
           var cbox = document.createElement('div'); cbox.className = 'proposal-tracks';
-          var ch = document.createElement('h3'); ch.textContent = 'CC 变更'; cbox.appendChild(ch);
+          var ch = document.createElement('h3'); ch.textContent = '控制曲线'; cbox.appendChild(ch);
           cc.forEach(function (c) {
             var row = document.createElement('div'); row.className = 'proposal-note';
             row.textContent = '轨 ' + c.track + ' · CC ' + c.controller + ' · ' +
@@ -3530,17 +3731,28 @@
           var d = document.createElement('div'); d.className = 'proposal-diff';
           [['改前', p.preview.before], ['改后', p.preview.after]].forEach(function (entry) {
             var section = document.createElement('section');
-            var h = document.createElement('h3'); h.textContent = '试听 ' + entry[0]; section.appendChild(h);
-            var play = document.createElement('button'); play.textContent = '▶ 播放' + entry[0];
-            play.onclick = function () { playProposalNotes(entry[1]); }; section.appendChild(play);
+            var h = document.createElement('h3'); h.textContent = '简易试听 · ' + entry[0]; section.appendChild(h);
+            var play = document.createElement('button'); play.textContent = '▶ 简易播放' + entry[0]; play.disabled = !entry[1].length;
+            play.onclick = function () { playProposalNotes(p.id, entry[0] === '改前' ? 'before' : 'after'); }; section.appendChild(play);
             proposalNoteList(section, entry[1]); d.appendChild(section);
           });
           root.appendChild(d);
+        } else {
+          var sketch = document.createElement('button');
+          sketch.id = 'listenMelody';
+          sketch.textContent = '▶ 简易试听 · 听旋律';
+          sketch.onclick = function () { playProposalNotes(p.id, 'melody'); };
+          root.appendChild(sketch);
+          var explanation = document.createElement('p');
+          explanation.className = 'proposal-muted';
+          explanation.textContent = '改前和改后音符相同。简易试听只供定位，无法还原乐器、音量和控制器变化。';
+          root.appendChild(explanation);
         }
         var note = document.createElement('p'); note.className = 'proposal-warning';
-        note.textContent = '仅试听变更附近的 8 秒简易音色；接受后另存的是完整 MIDI，真实音色以音源渲染为准。';
+        note.textContent = (hasNotes ? '简易试听只播放变更附近的音符，选段设置仅用于真实音源对比。' : '') +
+          '接受后另存完整 MIDI，原曲和当前编辑内容不变。';
         root.appendChild(note);
-      }).catch(function (e) { hint('读取提案失败：' + e.message, true); });
+      }).catch(function (e) { if (requestId === proposalDialogSeq) hint('读取提案失败：' + e.message, true); });
   }
   function showProposals() {
     var requestId = ++proposalDialogSeq;
@@ -3548,54 +3760,79 @@
       if (requestId !== proposalDialogSeq) return;
       if (!res.ok) { hint('提案队列不可用', true); return; }
       var pending = (res.proposals || []).filter(function (p) { return p.status === 'pending'; });
+      var finished = (res.proposals || []).filter(function (p) {
+        return p.status === 'accepted' || p.status === 'rejected';
+      });
       openDlg('AI 提案 · 由你决定', '<div id="proposalList" class="proposal-list"></div>');
       var root = $('proposalList');
       if (!pending.length) {
         var empty = document.createElement('p'); empty.className = 'proposal-muted';
-        empty.textContent = '没有待审核提案。你可以让 AI 提出改法，再在这里试听并选择是否另存。'; root.appendChild(empty); return;
+        empty.textContent = '没有待审核提案。你可以让 AI 提出改法，再在这里试听并选择是否另存。'; root.appendChild(empty);
       }
-      pending.forEach(function (p) {
+      pending.concat(finished).forEach(function (p) {
+        if (p === finished[0]) {
+          var heading = document.createElement('h3'); heading.textContent = '近期审核记录'; root.appendChild(heading);
+        }
         var card = document.createElement('article'); card.className = 'proposal-card';
         var head = document.createElement('div'); head.className = 'proposal-head';
         var title = document.createElement('b'); title.textContent = p.title;
-        var stateText = document.createElement('small'); stateText.textContent = '待审核';
+        var stateText = document.createElement('small');
+        stateText.textContent = p.status === 'accepted' ? '已接受' : (p.status === 'rejected' ? '已拒绝' : '待审核');
+        stateText.className = 'proposal-' + p.status;
         head.appendChild(title); head.appendChild(stateText); card.appendChild(head);
         var summary = document.createElement('p'); summary.textContent = p.summary; card.appendChild(summary);
         var counts = document.createElement('small');
-        counts.textContent = '新增 ' + p.counts.added + ' · 更新 ' + p.counts.updated + ' · 删除 ' + p.counts.deleted;
+        counts.textContent = proposalChanges(p.counts);
         card.appendChild(counts);
+        root.appendChild(card);
+        if (p.status !== 'pending') {
+          if (p.piece_id) {
+            var saved = document.createElement('small'); saved.textContent = '另存版本 · ' + p.piece_id;
+            card.appendChild(saved);
+          }
+          return;
+        }
         var actions = document.createElement('div'); actions.className = 'proposal-actions';
         var inspect = document.createElement('button'); inspect.textContent = '试听 / 查看';
         inspect.onclick = function () { showProposal(p.id); };
-        actions.appendChild(inspect); card.appendChild(actions); root.appendChild(card);
+        actions.appendChild(inspect); card.appendChild(actions);
       });
-    }).catch(function () { hint('提案队列连接失败', true); });
+    }).catch(function () { if (requestId === proposalDialogSeq) hint('提案队列连接失败', true); });
   }
   function decideProposal(id, decision) {
     stopProposalAudio();
+    var requestId = proposalDialogSeq;
+    var controls = $('dlg').querySelectorAll('#dlgActions button, #proposalDetail button, #proposalDetail input');
+    var enabled = Array.from(controls).filter(function (el) { return !el.disabled; });
+    enabled.forEach(function (el) { el.disabled = true; });
+    $('listenStatus').classList.remove('listen-error');
+    $('listenStatus').textContent = '正在保存决定…';
     fetch('/api/proposals/decision', {
       method: 'POST', headers: {'Content-Type':'application/json'},
       body: JSON.stringify({id:id, decision:decision})
     }).then(function (r) { return r.json().then(function (v) { return {ok:r.ok, status:r.status, value:v}; }); })
       .then(function (result) {
-        if (!result.ok) {
-          hint(result.value.detail || result.value.error || '提案未能处理', true);
-          showProposals(); return;
-        }
-        var p = result.value.proposal; closeDlg();
+        if (!result.ok || !result.value.ok) throw new Error(result.value.detail || result.value.error || '提案未能处理');
+        if (requestId === proposalDialogSeq) closeDlg();
         if (decision === 'accept') {
           loadPieces(state.doc && state.doc.id).then(function () {
             hint('已接受并另存 AI 版本；当前编辑器保持不变以保护你的草稿，请从曲目列表打开新版本');
-          });
+          }).catch(function () { hint('已另存，但曲目列表刷新失败，请稍后重新打开曲库', true); });
         } else hint('已拒绝提案，原曲未变');
         pollProposalCount();
-      }).catch(function (e) { hint('处理提案失败：' + e.message, true); });
+      }).catch(function (e) {
+        if (requestId === proposalDialogSeq) {
+          enabled.forEach(function (el) { el.disabled = false; });
+          $('listenStatus').classList.add('listen-error');
+          $('listenStatus').textContent = '处理提案失败：' + e.message;
+        } else hint('处理提案失败：' + e.message, true);
+      });
   }
   function pollProposalCount() {
     fetch('/api/proposals').then(function (r) { return r.json(); }).then(function (res) {
       var n = (res.proposals || []).filter(function (p) { return p.status === 'pending'; }).length;
       $('proposalCount').textContent = n;
-      $('btnProposals').title = n ? n + ' 个 AI 提案等你试听和决定' : '没有待审核提案';
+      $('btnProposals').title = n ? n + ' 个 AI 提案等你试听和决定' : '没有待审核提案，点击查看近期审核记录';
     }).catch(function () { $('proposalCount').textContent = '…'; });
   }
   function startProposalPoll() {
@@ -4557,6 +4794,13 @@
     $('btnMeta').onclick = openMeta;
     $('btnStems').onclick = openStems;
     $('btnMark').onclick = function () { toggleMarkerComposer(); };
+    $('btnMark').title = '标记选区，无选区时标记播放头附近（Shift+M）';
+    var markHere = document.createElement('button');
+    markHere.id = 'btnMarkHere'; markHere.textContent = '标记此处';
+    markHere.title = '标记播放头前后各 2 秒，保留当前选区';
+    markHere.onclick = function () { toggleMarkerComposer(true, true); };
+    var markerBar = document.querySelector('.markerbar');
+    if (markerBar) markerBar.appendChild(markHere);
     $('markerFilter').onchange = function () {
       state.markerFilter = this.value;
       renderAnnotations();

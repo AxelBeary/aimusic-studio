@@ -6,10 +6,7 @@ has in their head (key, chords per bar, scale degrees, range, velocity, bar/beat
 track) together with the sentence they wrote, so "make this part less boring"
 is actionable without dumping the note table.
 
-The store is deliberately in memory, like the proposal queue in
-``collaboration.py``: a restart clears markers.  Persistence would belong in
-``.aimusic-studio/`` and is a product decision, not something this module
-silently does.
+Markers stay in memory unless the caller supplies a per-library data directory.
 """
 from __future__ import annotations
 
@@ -17,11 +14,13 @@ import hashlib
 import json
 import threading
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
+from pathlib import Path
 from uuid import uuid4
 
 from . import ops, theory
+from .review_store import read_snapshot, write_snapshot
 
 __all__ = [
     'CONTEXT_BUDGET',
@@ -373,35 +372,57 @@ def build_context(doc: dict, note_ids=None, start_tick=None, end_tick=None,
 
 # ────────────────────────── store ──────────────────────────
 class AnnotationStore:
-    """Thread-safe, in-memory marker queue for one Studio process.
+    """Thread-safe marker queue for one Studio process.
 
     Version protocol: ``request_version`` starts at 1 and only bumps when an
     instruction field changes; that bump also reopens the marker and clears its
     completion.  Deciding ``complete`` requires echoing the current version.
     """
 
-    def __init__(self):
+    def __init__(self, data_dir: Path | None = None):
         self._items: dict[str, Annotation] = {}   # insertion order = age
         self._lock = threading.RLock()
         self._last: dict | None = None            # context dedupe snapshot
 
-    # ---- limits ----
-    def _trim_locked(self, keep: str | None = None):
-        pending = [k for k, a in self._items.items() if a.status == 'pending']
-        excess = len(pending) - MAX_PENDING
-        if excess > 0:
-            for k in [k for k in pending if k != keep][:excess]:
-                del self._items[k]
-        finished = [k for k, a in self._items.items() if a.status != 'pending']
-        excess = len(finished) - MAX_FINISHED
-        if excess > 0:
-            for k in [k for k in finished if k != keep][:excess]:
-                del self._items[k]
+        self._path = None if data_dir is None else Path(data_dir) / 'annotations.json'
+        if self._path is not None:
+            for record in read_snapshot(self._path):
+                try:
+                    a = Annotation(**record)
+                    if (not isinstance(a.id, str) or not a.id or a.id in self._items
+                            or a.status not in STATUSES or type(a.request_version) is not int
+                            or a.request_version < 1 or not isinstance(a.note_ids, list)
+                            or a.instruction_hash != _instruction_digest(a.instruction())
+                            or (a.status == 'pending') != (a.completion is None)
+                            or (a.completion is not None and (
+                                not isinstance(a.completion, dict)
+                                or a.completion.get('status') != a.status
+                                or a.completion.get('request_version') != a.request_version))):
+                        raise ValueError('invalid marker identity, instruction or decision')
+                    self._items[a.id] = a
+                except (TypeError, ValueError) as exc:
+                    raise ValueError(f'invalid annotations.json: {exc}') from exc
+
+    def _commit_locked(self, changed: Annotation) -> dict:
+        # The changed marker is a new object. Stage trims too, so a failed write
+        # leaves both the old marker and any eviction candidates untouched.
+        items = self._items.copy()
+        items[changed.id] = changed
+        pending = changed.status == 'pending'
+        limit = MAX_PENDING if pending else MAX_FINISHED
+        peers = [k for k, a in items.items()
+                 if k != changed.id and (a.status == 'pending') == pending]
+        for key in peers[:max(0, len(peers) + 1 - limit)]:
+            del items[key]
+        if self._path is not None:
+            write_snapshot(self._path, [a.to_dict() for a in items.values()])
+        self._items = items
+        return changed.to_dict()
 
     # ---- create / read / update ----
     def create(self, piece_id, *, comment='', note_ids=None, start_tick=None,
                end_tick=None, track=None, time_space=None, actor='human',
-               context=None) -> dict:
+               context=None, context_factory=None) -> dict:
         piece = _check_piece(piece_id)
         comment = _check_comment(comment)
         ids = _check_note_ids(note_ids)
@@ -418,11 +439,11 @@ class AnnotationStore:
                        track=track, note_ids=ids, comment=comment,
                        context=deepcopy(context), request_version=1,
                        instruction_hash='', status='pending', completion=None)
+        if context_factory is not None:
+            a.context = context_factory(a.instruction())
         a.instruction_hash = _instruction_digest(a.instruction())
         with self._lock:
-            self._items[a.id] = a
-            self._trim_locked(keep=a.id)
-            return a.to_dict()
+            return self._commit_locked(a)
 
     def list(self, piece=None, status=None) -> list[dict]:
         if piece is not None:
@@ -440,7 +461,7 @@ class AnnotationStore:
                 raise KeyError(annotation_id)
             return a.to_dict()
 
-    def update(self, annotation_id, **fields) -> dict:
+    def update(self, annotation_id, *, context_factory=None, **fields) -> dict:
         allowed = set(INSTRUCTION_FIELDS) | {'context'}
         unknown = set(fields) - allowed
         if unknown:
@@ -461,21 +482,24 @@ class AnnotationStore:
                                        note_ids=ids)
                      if 'time_space' in fields else a.time_space)
             context = deepcopy(fields['context']) if 'context' in fields else a.context
-            digest = _instruction_digest({
+            instruction = {
                 'comment': comment, 'time_space': space, 'start_tick': start,
                 'end_tick': end, 'track': track, 'note_ids': ids,
-            })
+            }
+            if context_factory is not None:
+                context = context_factory(instruction)
+            digest = _instruction_digest(instruction)
 
-            a.comment, a.note_ids = comment, ids
-            a.start_tick, a.end_tick, a.track = start, end, track
-            a.time_space, a.context = space, context
-            a.updated_at = _now()
+            if digest == a.instruction_hash and context == a.context:
+                return a.to_dict()
+            a = replace(a, comment=comment, note_ids=ids, start_tick=start, end_tick=end,
+                        track=track, time_space=space, context=context, updated_at=_now())
             if digest != a.instruction_hash:
                 a.instruction_hash = digest
                 a.request_version += 1
                 a.completion = None
                 a.status = 'pending'
-            return a.to_dict()
+            return self._commit_locked(a)
 
     # ---- decisions ----
     def decide(self, annotation_id, *, action, request_version=None,
@@ -502,7 +526,7 @@ class AnnotationStore:
                     return a.to_dict()          # idempotent retry
                 if a.status != 'pending':
                     raise ConflictError(f'annotation is already {a.status}')
-                a.status = 'completed'
+                a = replace(a, status='completed')
                 a.completion = {'status': 'completed',
                                 'request_version': request_version,
                                 'note': note, 'actor': actor, 'at': _now()}
@@ -511,13 +535,12 @@ class AnnotationStore:
                     return a.to_dict()          # idempotent retry
                 if a.status != 'pending':
                     raise ConflictError(f'annotation is already {a.status}')
-                a.status = 'dismissed'
+                a = replace(a, status='dismissed')
                 a.completion = {'status': 'dismissed',
                                 'request_version': a.request_version,
                                 'note': note, 'actor': actor, 'at': _now()}
             a.updated_at = _now()
-            self._trim_locked(keep=a.id)
-            return a.to_dict()
+            return self._commit_locked(a)
 
     # ---- agent-facing context ----
     @staticmethod
