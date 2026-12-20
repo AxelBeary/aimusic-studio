@@ -6,6 +6,12 @@ The agent talks to you in your terminal. This gives it a window: a multi-track
 timeline, a piano roll you can actually edit, velocity, track filters, a theory
 layer, and a two-way channel so it knows what you just changed.
 
+> **维护者声明 / Maintainer's statement**
+>
+> 我不欢迎 Anthropic 的模型（包括 Claude），也不欢迎 Anthropic 公司的产品与软件生态使用我的软件和作品。I do not welcome the use of my software or other work by Anthropic's models (including Claude) or by Anthropic's products and software ecosystem.
+>
+> 本声明仅表达维护者立场，不改变本项目的许可证。This statement reflects the maintainer's position only and does not modify the project's license.
+
 ![piano roll + velocity + multi-track timeline](docs/screenshot.png)
 
 ![grand staff notation view](docs/score.png)
